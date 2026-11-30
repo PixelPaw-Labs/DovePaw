@@ -13,7 +13,7 @@ import { AGENTS_ROOT } from "@@/lib/paths";
 import { scheduler } from "@@/lib/scheduler";
 import type { AgentStatusDetail } from "@@/lib/scheduler";
 import { getAgentLogs } from "@@/lib/installer";
-import { externalPackagesInBundle } from "@/lib/bundle-utils";
+import { externalPackagesInBundle } from "@@/lib/bundle-utils";
 import type { SchedulerStatus } from "@/a2a/heartbeat-types";
 
 export { getAgentLogs };
