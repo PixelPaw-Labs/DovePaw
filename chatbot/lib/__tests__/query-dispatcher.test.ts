@@ -168,16 +168,26 @@ describe("SseQueryDispatcher", () => {
     return vi.fn();
   }
 
-  it("onSession sends session event", () => {
+  it("onSession logs the session event, then sends it with its log seq", () => {
     const send = makeSend();
     new SseQueryDispatcher(send).onSession("sess-1");
-    expect(send).toHaveBeenCalledWith({ type: "session", sessionId: "sess-1" });
+    expect(send).toHaveBeenCalledWith({
+      type: "session",
+      sessionId: "sess-1",
+      seq: expect.any(Number),
+    });
   });
 
   it("onTextDelta sends text event", () => {
     const send = makeSend();
     new SseQueryDispatcher(send).onTextDelta("hello");
     expect(send).toHaveBeenCalledWith({ type: "text", content: "hello" });
+  });
+
+  it("onPromptSuggestion sends the predicted next prompt", () => {
+    const send = makeSend();
+    new SseQueryDispatcher(send).onPromptSuggestion("Run the tests");
+    expect(send).toHaveBeenCalledWith({ type: "prompt_suggestion", suggestion: "Run the tests" });
   });
 
   it("onThinking sends thinking event", () => {

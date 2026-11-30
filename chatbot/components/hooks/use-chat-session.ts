@@ -5,7 +5,6 @@ import type { ChatSsePermission, ChatSseQuestion } from "@/lib/chat-sse";
 import type { ChatMessage } from "./use-messages";
 import {
   agentChatUrl,
-  sessionStreamUrl,
   activeSessionUrl,
   sessionDetailUrl,
   agentSessionsUrl,
@@ -15,7 +14,7 @@ import { useTextAnimation } from "./use-text-animation";
 import { processActiveStreamEvent } from "./process-stream-event";
 import { parseSessions } from "./use-agent-sessions";
 import { readSseStream } from "./read-sse-stream";
-import { startPolling } from "./poll-session";
+import { eventSeq, followSessionStream } from "./follow-session-stream";
 import {
   activeSessionResponseSchema,
   fetchSessionDetail,
@@ -38,6 +37,7 @@ export function useChatSession(agentId: AgentId) {
   const [pendingPermissions, setPendingPermissions] = useState<ChatSsePermission[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<ChatSseQuestion[]>([]);
   const [pendingQueue, setPendingQueue] = useState<string[]>([]);
+  const [promptSuggestion, setPromptSuggestion] = useState<string | null>(null);
 
   // ─── Refs ─────────────────────────────────────────────────────────────────────
   const abortRef = useRef<AbortController | null>(null);
@@ -46,21 +46,12 @@ export function useChatSession(agentId: AgentId) {
   const isLoadingRef = useRef(false);
   const assistantIdRef = useRef<string | null>(null);
   const pendingToolNameRef = useRef<string | null>(null);
-  const messagesRef = useRef<ChatMessage[]>([]);
   const pendingQueueRef = useRef<string[]>([]);
-  const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Tracks the last-animated assistant text and its ID across poll ticks.
-  const pollPrevTextRef = useRef("");
-  const pollAssistantIdRef = useRef<string | null>(null);
 
   // Keep refs in sync with state
   useEffect(() => {
     isLoadingRef.current = isLoading;
   }, [isLoading]);
-
-  useEffect(() => {
-    messagesRef.current = messages;
-  }, [messages]);
 
   // ─── updateActiveMessages (stable callback referencing setMessages) ────────────
   const updateActiveMessages = useCallback((updater: (prev: ChatMessage[]) => ChatMessage[]) => {
@@ -96,72 +87,54 @@ export function useChatSession(agentId: AgentId) {
     pendingToolNameRef,
     setPendingPermissions,
     setPendingQuestions,
+    setPromptSuggestion,
   };
 
   // ─── connectStream ────────────────────────────────────────────────────────────
   /**
-   * Connect to an existing session's SSE stream for reconnect/setSessionId.
-   * warmReconnect=true: reuse the last assistant message ID from messagesRef.
-   * warmReconnect=false: create a new assistant message (or use resumeHint).
+   * Rebuild a running turn by replaying its events from the session log after
+   * `after`, then follow it live until done/cancelled. The assistant bubble is
+   * added on the first event that renders into it, so a turn that has produced
+   * nothing yet doesn't show "(no response)".
    */
   const connectStream = useCallback(
-    (
-      sessionId: string,
-      warmReconnect: boolean,
-      resumeHint?: { assistantId: string; text: string; seq: number },
-    ) => {
+    (sessionId: string, after: number) => {
       abortRef.current?.abort();
       const abort = new AbortController();
       abortRef.current = abort;
+      animation.reset();
 
-      let resumeAssistantId: string;
-      // For cold reconnect with no resumeHint, we delay creating the assistant message
-      // until the first text/result event arrives. This prevents "(no response)" when
-      // reconnecting to a session that has no buffered SSE events (e.g. Dove-triggered
-      // A2A sessions whose events are not served by /api/chat/stream/).
-      let messageReady = true;
-      if (warmReconnect) {
-        const lastAssistant = messagesRef.current.toReversed().find((m) => m.role === "assistant");
-        resumeAssistantId = lastAssistant?.id ?? crypto.randomUUID();
-      } else {
-        if (resumeHint) {
-          resumeAssistantId = resumeHint.assistantId;
-          lastSeqRef.current = resumeHint.seq;
-          animation.seed(resumeAssistantId, resumeHint.text);
-        } else {
-          resumeAssistantId = crypto.randomUUID();
-          lastSeqRef.current = 0;
-          messageReady = false; // add lazily on first text/result
-        }
-      }
-      assistantIdRef.current = resumeAssistantId;
-
-      const after = lastSeqRef.current;
-      const url = `${sessionStreamUrl(sessionId)}?after=${after}`;
+      const assistantId = crypto.randomUUID();
+      assistantIdRef.current = assistantId;
+      lastSeqRef.current = after;
+      let messageReady = false;
 
       void (async () => {
         try {
-          const response = await fetch(url, { signal: abort.signal });
-          if (!response.ok || !response.body) return;
-          await readSseStream(response.body, (event) => {
-            if (abort.signal.aborted) return;
-            const seq = (event as Record<string, unknown>).seq;
-            if (typeof seq === "number") lastSeqRef.current = seq;
-
-            if (event.type === "session") {
-              sessionIdRef.current = event.sessionId;
-              setCurrentSessionId(event.sessionId);
-            } else {
-              // Lazily create the assistant message on first text/result/done content.
+          await followSessionStream({
+            sessionId,
+            after,
+            signal: abort.signal,
+            onEvent: (event) => {
+              const seq = eventSeq(event);
+              if (seq !== undefined) lastSeqRef.current = seq;
+              if (event.type === "session") {
+                sessionIdRef.current = event.sessionId;
+                setCurrentSessionId(event.sessionId);
+                return;
+              }
               if (
                 !messageReady &&
-                (event.type === "text" || (event.type === "done" && Boolean(event.content)))
+                (event.type === "text" ||
+                  event.type === "thinking" ||
+                  event.type === "tool_call" ||
+                  (event.type === "done" && Boolean(event.content)))
               ) {
                 messageReady = true;
                 setMessages((prev) => [
                   ...prev,
                   {
-                    id: resumeAssistantId,
+                    id: assistantId,
                     role: "assistant" as const,
                     segments: [{ type: "text" as const, content: "" }],
                     isLoading: true,
@@ -169,21 +142,19 @@ export function useChatSession(agentId: AgentId) {
                   },
                 ]);
               }
-              if (messageReady) {
-                processActiveStreamEvent(event, resumeAssistantId, streamCtx, {
+              if (messageReady || event.type === "permission" || event.type === "question") {
+                processActiveStreamEvent(event, assistantId, streamCtx, {
                   onDone: () => setIsLoading(false),
                   onCancelled: () => setIsLoading(false),
                 });
               }
-            }
+            },
           });
         } catch (err: unknown) {
           if (err instanceof Error && err.name === "AbortError") return;
-          animation.flush(resumeAssistantId);
         } finally {
+          animation.flush(assistantId);
           // Only clear loading if this stream is still the active one.
-          // If the session was switched externally, abortRef was already nulled
-          // and the new session owns isLoading.
           if (abortRef.current === abort) {
             setIsLoading(false);
             abortRef.current = null;
@@ -212,6 +183,7 @@ export function useChatSession(agentId: AgentId) {
       animation.reset();
       setPendingPermissions([]);
       setPendingQuestions([]);
+      setPromptSuggestion(null);
 
       const abort = new AbortController();
       abortRef.current = abort;
@@ -237,6 +209,26 @@ export function useChatSession(agentId: AgentId) {
       setIsLoading(true);
 
       const endpoint = agentChatUrl(agentId);
+      lastSeqRef.current = 0;
+      let finished = false;
+      const onEvent = (event: Parameters<typeof processActiveStreamEvent>[0]) => {
+        if (abort.signal.aborted) return;
+        const seq = eventSeq(event);
+        if (seq !== undefined) {
+          if (seq <= lastSeqRef.current) return;
+          lastSeqRef.current = seq;
+        }
+        if (event.type === "session") {
+          sessionIdRef.current = event.sessionId;
+          setCurrentSessionId(event.sessionId);
+          return;
+        }
+        if (event.type === "done" || event.type === "cancelled") finished = true;
+        processActiveStreamEvent(event, assistantId, streamCtx, {
+          onDone: () => setIsLoading(false),
+          onCancelled: () => setIsLoading(false),
+        });
+      };
 
       try {
         const response = await fetch(endpoint, {
@@ -247,21 +239,25 @@ export function useChatSession(agentId: AgentId) {
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-        await readSseStream(response.body!, (event) => {
-          if (abort.signal.aborted) return;
-          const seq = (event as Record<string, unknown>).seq;
-          if (typeof seq === "number") lastSeqRef.current = seq;
-
-          if (event.type === "session") {
-            sessionIdRef.current = event.sessionId;
-            setCurrentSessionId(event.sessionId);
-          } else {
-            processActiveStreamEvent(event, assistantId, streamCtx, {
-              onDone: () => setIsLoading(false),
-              onCancelled: () => setIsLoading(false),
-            });
-          }
-        });
+        let dropped: unknown = null;
+        try {
+          await readSseStream(response.body!, onEvent);
+        } catch (err: unknown) {
+          if (abort.signal.aborted) throw err;
+          dropped = err;
+        }
+        // The connection ended before the turn did: pick up from the last seen event.
+        const sessionId = sessionIdRef.current;
+        if (!finished && sessionId) {
+          await followSessionStream({
+            sessionId,
+            after: lastSeqRef.current,
+            signal: abort.signal,
+            onEvent,
+          });
+        } else if (dropped) {
+          throw dropped;
+        }
       } catch (err: unknown) {
         if (err instanceof Error && err.name === "AbortError") return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -306,10 +302,6 @@ export function useChatSession(agentId: AgentId) {
     const sessionId = sessionIdRef.current;
     abortRef.current?.abort();
     abortRef.current = null;
-    if (pollTimeoutRef.current) {
-      clearTimeout(pollTimeoutRef.current);
-      pollTimeoutRef.current = null;
-    }
     pendingQueueRef.current = [];
     setPendingQueue([]);
     animation.flush(assistantIdRef.current ?? "");
@@ -348,6 +340,7 @@ export function useChatSession(agentId: AgentId) {
     setCurrentSessionId(null);
     setPendingPermissions([]);
     setPendingQuestions([]);
+    setPromptSuggestion(null);
     void fetch(activeSessionUrl(agentId), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -379,146 +372,46 @@ export function useChatSession(agentId: AgentId) {
     [agentId],
   );
 
-  // ─── handlePoll — delta-streaming callback for startPolling ─────────────────────
-  const handlePoll = useCallback(
-    ({
-      messages: polledMsgs,
-      status: pollStatus,
-    }: {
-      messages: ChatMessage[];
-      status: "running" | "done" | "cancelled";
-    }) => {
-      const pollAssistant = polledMsgs.toReversed().find((m) => m.role === "assistant");
-      const newText =
-        pollAssistant?.segments
-          .filter((s): s is { type: "text"; content: string } => s.type === "text")
-          .map((s) => s.content)
-          .join("") ?? "";
-
-      // On first poll with an assistant message, add a blank animated entry.
-      if (!pollAssistantIdRef.current && pollAssistant) {
-        pollAssistantIdRef.current = pollAssistant.id;
-        assistantIdRef.current = pollAssistant.id;
-        setMessages([
-          ...polledMsgs.slice(0, -1),
-          {
-            id: pollAssistant.id,
-            role: "assistant" as const,
-            segments: [{ type: "text" as const, content: "" }],
-            isLoading: true,
-            agentId,
-          },
-        ]);
-      }
-
-      // Animate only new text since the last poll tick.
-      const delta = newText.slice(pollPrevTextRef.current.length);
-      if (delta && pollAssistantIdRef.current) {
-        animation.enqueue(pollAssistantIdRef.current, delta);
-        pollPrevTextRef.current = newText;
-      }
-
-      if (pollStatus !== "running") {
-        const aid = pollAssistantIdRef.current;
-        if (aid) animation.flush(aid);
-        setMessages(polledMsgs);
-        setIsLoading(false);
-        pollPrevTextRef.current = "";
-        pollAssistantIdRef.current = null;
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- animation is stable
-    [agentId, animation],
-  );
-
-  // ─── reconnectRunningSession ──────────────────────────────────────────────────
-  // Shared by setSessionId and the mount effect: computes resumeHint, sets
-  // messages, and routes to connectStream (buffered SSE) or startPolling (A2A).
-  const reconnectRunningSession = useCallback(
-    ({
-      sessionId,
-      stamped,
-      resumeSeq,
-      warmReconnect,
-      isCancelled,
-    }: {
-      sessionId: string;
-      stamped: ChatMessage[];
-      resumeSeq: number;
-      warmReconnect: boolean;
-      isCancelled: () => boolean;
-    }) => {
-      const lastAssistant = stamped.toReversed().find((m) => m.role === "assistant");
-      const resumeText =
-        lastAssistant?.segments
-          .filter((s): s is { type: "text"; content: string } => s.type === "text")
-          .map((s) => s.content)
-          .join("") ?? "";
-      const resumeHint =
-        resumeSeq > 0 && lastAssistant && resumeText
-          ? { assistantId: lastAssistant.id, text: resumeText, seq: resumeSeq }
-          : undefined;
-      const lastMsg = stamped[stamped.length - 1];
-      setMessages(
-        resumeHint ? stamped : lastMsg?.role === "assistant" ? stamped.slice(0, -1) : stamped,
-      );
+  // ─── resumeRunningSession ─────────────────────────────────────────────────────
+  // The saved assistant text for a running turn is partial, so drop it and replay
+  // the whole turn from the event log instead of splicing the two together.
+  const resumeRunningSession = useCallback(
+    (sessionId: string, stamped: ChatMessage[], turnStartSeq: number) => {
+      const last = stamped.at(-1);
+      setMessages(last?.role === "assistant" ? stamped.slice(0, -1) : stamped);
       setIsLoading(true);
-      if (resumeHint) {
-        connectStream(sessionId, warmReconnect, resumeHint);
-      } else {
-        // No buffered SSE (e.g. Dove-triggered A2A session) — poll DB instead.
-        pollPrevTextRef.current = "";
-        pollAssistantIdRef.current = null;
-        startPolling({
-          agentId,
-          sessionId,
-          isCancelled,
-          getCurrentSessionId: () => sessionIdRef.current,
-          pollTimeoutRef,
-          onPoll: handlePoll,
-        });
-      }
+      connectStream(sessionId, turnStartSeq);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- animation is stable
-    [agentId, connectStream, handlePoll],
+    [connectStream],
   );
 
   // ─── setSessionId ─────────────────────────────────────────────────────────────
   const setSessionId = useCallback(
     async (id: string | null) => {
       if (!id) return;
-      // Set immediately so in-flight poll/stream callbacks can detect a stale session.
+      // Set immediately so in-flight stream callbacks can detect a stale session.
       sessionIdRef.current = id;
       abortRef.current?.abort();
       abortRef.current = null;
-      if (pollTimeoutRef.current) {
-        clearTimeout(pollTimeoutRef.current);
-        pollTimeoutRef.current = null;
-      }
       lastSeqRef.current = 0;
       animation.reset();
       setMessages([]);
       setIsLoading(false);
       setPendingPermissions([]);
       setPendingQuestions([]);
+      setPromptSuggestion(null);
       void (async () => {
         try {
           const {
             messages: stamped,
-            resumeSeq,
+            turnStartSeq,
             status,
           } = await fetchSessionDetail(sessionDetailUrl(agentId, id), agentId);
           // Another setSessionId call may have fired while fetch was in flight.
           if (sessionIdRef.current !== id) return;
           setCurrentSessionId(id);
           if (status === "running") {
-            reconnectRunningSession({
-              sessionId: id,
-              stamped,
-              resumeSeq,
-              warmReconnect: false,
-              isCancelled: () => sessionIdRef.current !== id,
-            });
+            resumeRunningSession(id, stamped, turnStartSeq);
           } else {
             setMessages(stamped);
           }
@@ -529,7 +422,7 @@ export function useChatSession(agentId: AgentId) {
       })();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- animation is stable
-    [agentId, animation, connectStream, reconnectRunningSession],
+    [agentId, animation, resumeRunningSession],
   );
 
   // ─── resolvePermission ────────────────────────────────────────────────────────
@@ -603,7 +496,7 @@ export function useChatSession(agentId: AgentId) {
         const {
           messages: stamped,
           status,
-          resumeSeq,
+          turnStartSeq,
         } = await fetchSessionDetail(sessionDetailUrl(agentId, resolvedId), agentId);
         if (cancelled) return;
 
@@ -611,13 +504,7 @@ export function useChatSession(agentId: AgentId) {
         setCurrentSessionId(resolvedId);
 
         if (status === "running") {
-          reconnectRunningSession({
-            sessionId: resolvedId,
-            stamped,
-            resumeSeq,
-            warmReconnect: lastSeqRef.current !== 0,
-            isCancelled: () => cancelled,
-          });
+          resumeRunningSession(resolvedId, stamped, turnStartSeq);
         } else {
           setMessages(stamped);
         }
@@ -629,12 +516,8 @@ export function useChatSession(agentId: AgentId) {
       cancelled = true;
       abortRef.current?.abort();
       abortRef.current = null;
-      if (pollTimeoutRef.current) {
-        clearTimeout(pollTimeoutRef.current);
-        pollTimeoutRef.current = null;
-      }
     };
-    // Only re-run on agentId changes. connectStream is stable.
+    // Only re-run on agentId changes. resumeRunningSession is stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentId]);
 
@@ -645,6 +528,7 @@ export function useChatSession(agentId: AgentId) {
     pendingPermissions,
     pendingQuestions,
     pendingQueue,
+    promptSuggestion,
     sendMessage,
     cancelMessage,
     newSession,

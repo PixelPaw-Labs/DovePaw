@@ -197,6 +197,7 @@ export function startSubAgentQuery({
       },
       ...(defaultModel ? { model: defaultModel } : {}),
       settings: { outputStyle: "Sub-agent" },
+      promptSuggestions: true,
       agent: def.displayName,
       // Mirrors the executor's `existingState ? { resume } : {}` — a resumed session
       // always sets `resume`, even if the stored ID is empty.

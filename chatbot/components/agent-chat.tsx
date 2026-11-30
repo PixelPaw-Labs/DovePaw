@@ -112,6 +112,7 @@ function AgentChatSession({
       pendingPermissions={session.pendingPermissions}
       pendingQuestions={session.pendingQuestions}
       pendingQueue={session.pendingQueue}
+      promptSuggestion={session.promptSuggestion}
       sendMessage={session.sendMessage}
       cancelMessage={session.cancelMessage}
       newSession={session.newSession}

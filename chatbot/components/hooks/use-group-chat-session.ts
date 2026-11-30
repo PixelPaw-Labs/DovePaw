@@ -7,10 +7,10 @@ import {
   activeSessionUrl,
   sessionDetailUrl,
   agentChatUrl,
-  sessionStreamUrl,
   type AgentId,
 } from "@/lib/agent-api-urls";
 import { readSseStream } from "./read-sse-stream";
+import { followSessionStream } from "./follow-session-stream";
 import { activeSessionResponseSchema, fetchSessionDetail } from "./session-api-client";
 
 interface MemberState {
@@ -209,7 +209,7 @@ export function useGroupChatSession(memberAgentIds: string[], groupName: string)
   );
 
   const connectStream = useCallback(
-    (agentId: string, sessionId: string, assistantId: string, resumeSeq: number) => {
+    (agentId: string, sessionId: string, assistantId: string, after: number) => {
       const state = memberStateRef.current.get(agentId);
       if (!state) return;
       state.abort?.abort();
@@ -219,12 +219,11 @@ export function useGroupChatSession(memberAgentIds: string[], groupName: string)
 
       void (async () => {
         try {
-          const response = await fetch(`${sessionStreamUrl(sessionId)}?after=${resumeSeq}`, {
+          await followSessionStream({
+            sessionId,
+            after,
             signal: abort.signal,
-          });
-          if (!response.ok || !response.body) return;
-          await readSseStream(response.body, (event) => {
-            if (!abort.signal.aborted) handleEvent(event, assistantId, state);
+            onEvent: (event) => handleEvent(event, assistantId, state),
           });
         } catch (err: unknown) {
           if (err instanceof Error && err.name === "AbortError") return;
@@ -535,20 +534,14 @@ export function useGroupChatSession(memberAgentIds: string[], groupName: string)
         const state = memberStateRef.current.get(agentId);
         if (!state) continue;
         state.sessionId = id;
-        const { messages: stamped, status, resumeSeq } = detail;
+        const { messages: stamped, status, turnStartSeq } = detail;
         if (status === "running") {
+          // Replay the whole running turn into the last assistant bubble rather than
+          // continuing from its partially saved text.
           const lastAssistant = stamped.toReversed().find((m) => m.role === "assistant");
           const assistantId = lastAssistant?.id ?? crypto.randomUUID();
-          const resumeText =
-            lastAssistant?.segments
-              // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- narrowing MessageSegment union to text
-              .filter((s): s is { type: "text"; content: string } => s.type === "text")
-              .map((s) => s.content)
-              .join("") ?? "";
-          if (resumeText && resumeSeq > 0 && animationRef.current) {
-            animationRef.current.seed(assistantId, resumeText);
-          }
-          connectStream(agentId, id, assistantId, resumeSeq);
+          animationRef.current?.seed(assistantId, "");
+          connectStream(agentId, id, assistantId, turnStartSeq);
         }
       }
     })();

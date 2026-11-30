@@ -25,14 +25,17 @@ export async function readSseStream(
     const parts = buffer.split("\n\n");
     buffer = parts.pop() ?? "";
     for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith("data: ")) continue;
+      const data = part
+        .split("\n")
+        .filter((line) => line.startsWith("data: "))
+        .map((line) => line.slice(6))
+        .join("\n");
+      if (!data) continue;
       try {
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- JSON from trusted SSE stream
-        const event = JSON.parse(line.slice(6)) as ChatSseEvent;
-        onEvent(event);
+        onEvent(JSON.parse(data) as ChatSseEvent);
       } catch {
-        // ignore malformed SSE lines
+        // ignore malformed SSE blocks
       }
     }
   }

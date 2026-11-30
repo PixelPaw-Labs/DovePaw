@@ -99,6 +99,10 @@ classDiagram
     type: progress
     result: StreamedResult
   }
+  class PromptSuggestion {
+    type: prompt_suggestion
+    suggestion
+  }
   class Permission {
     type: permission
     requestId
@@ -129,6 +133,7 @@ classDiagram
   ChatSseEvent <|.. Cancelled
   ChatSseEvent <|.. Error_
   ChatSseEvent <|.. Progress
+  ChatSseEvent <|.. PromptSuggestion
   ChatSseEvent <|.. Permission
   ChatSseEvent <|.. Question
   ChatSseEvent <|.. GroupMember
@@ -143,7 +148,7 @@ Effort levels filter what reaches the browser:
 | `low`  | pass-through (with `\n\n` separator after tool calls) | suppressed   | inserts separator, then suppressed | suppressed   | suppressed   | pass-through      |
 | `high` | pass-through                                          | pass-through | pass-through                       | pass-through | pass-through | pass-through      |
 
-`structural events` = session, error, cancelled, done, permission, question, group_member, agent_status.
+`structural events` = session, error, cancelled, done, permission, question, prompt_suggestion, group_member, agent_status.
 
 ## 4. `useChatSession` — the central client hook
 
@@ -153,27 +158,41 @@ stateDiagram-v2
   Idle --> Streaming: sendMessage → POST /api/chat (SSE)
   Streaming --> Streaming: events drain to processActiveStreamEvent → setMessages
   Streaming --> Idle: done OR cancelled OR error
-  Idle --> Reconnect: setSessionId (history click)
-  Reconnect --> SseReplay: status=running AND resumeHint (resumeSeq, last assistant text)
-  Reconnect --> Polling: status=running AND no resumeHint (Dove-triggered A2A session)
-  SseReplay --> Idle: done / cancelled
-  Polling --> Idle: status flips done/cancelled
+  Streaming --> Replay: POST stream drops before done → follow from last seq
+  Idle --> Replay: setSessionId or mount, status=running → follow from turnStartSeq
+  Replay --> Idle: done / cancelled, or server closes because the session stopped running
   Idle --> Idle: newSession → reset state + PUT active_session id=null
   Idle --> Idle: deleteSession → DELETE /api/chat
   Streaming --> Idle: cancelMessage → abortRef.abort + fire-and-forget DELETE method=stop
 ```
 
-### Two reconnect strategies
+### One replay path for every reconnect
+
+Every chat event is written to the `session_events` table first and then emitted on an in-process bus (`publishSessionEvent` in `chatbot/lib/session-events.ts`). The table id is an AUTOINCREMENT integer that never resets, and it is stamped on the event as `seq`. Dove events come from `SseQueryDispatcher`; sub-agent events arrive from the A2A process through the relay (ADR-0004), which is their only writer.
 
 ```mermaid
 flowchart TD
-  rec["reconnectRunningSession"]
-  rec --> rh{"resumeSeq > 0<br/>AND lastAssistant<br/>AND resumeText present?"}
-  rh -- yes --> sse["connectStream(sessionId, warmReconnect, resumeHint)<br/>GET /api/chat/stream/&lt;sessionId&gt;?after=&lt;seq&gt;<br/>replays buffered events via readSseStream"]
-  rh -- no --> poll["startPolling<br/>poll DB session detail every N ms<br/>fall through Dove-triggered A2A sessions whose events aren't in /api/chat/stream/"]
+  client["followSessionStream(sessionId, after)"] --> get["GET /api/chat/stream/&lt;sessionId&gt;?after=&lt;seq&gt;<br/>(or Last-Event-ID header)"]
+  get --> sub["sessionEventStream: subscribe to the live bus first"]
+  sub --> page["replay the log after the cursor, 500 rows per page"]
+  page --> tail["tail live events, skipping any seq at or below the cursor"]
+  tail --> close{"done / cancelled event,<br/>or session no longer running?"}
+  close -- yes --> endStream["close the stream"]
+  close -- "network drop" --> retry["client retries from its last seq<br/>(backoff 500 ms doubling to 5 s, 6 tries)"]
+  retry --> get
 ```
 
-The buffered `/api/chat/stream/` endpoint has a 60-second TTL (session-events.ts). After 60s of no subscribers, the buffer is cleared. A reconnect attempt that arrives after that falls into the DB-polling path. This is why long-running Dove-A2A sessions can be reopened from history without losing prior content.
+- Subscribing before the replay means no event can fall between the end of the replay and the start of the live tail. The cursor check drops the overlap.
+- Each SSE block carries an `id:` line, and the client also drops any event whose `seq` it has already applied, so a retry never applies an event twice.
+- Replayed `permission` prompts are skipped unless the request is still pending.
+- The session detail API returns `turnStartSeq`: the id of the last `done` or `cancelled` event. Reopening a running session replays from there, which rebuilds only the current turn on top of the saved messages.
+- The same `sessionEventStream` helper serves `/api/agent/<name>/chat` (after a `session` event) and `/api/groups/stream/<groupContextId>`.
+
+### Next-prompt hint
+
+Dove and sub-agent `query()` calls set `promptSuggestions: true`. After each turn except the first, the SDK sends a `prompt_suggestion` message after the `result` message. `consumeQueryEvents` passes it to `dispatcher.onPromptSuggestion`, and it reaches the browser as a `prompt_suggestion` event before the turn's `done` event. Group members do not forward it.
+
+`useChatSession` keeps the latest suggestion in `promptSuggestion` and clears it when a message is sent, a session is opened or a new session starts. `ChatInputBar` shows it as the placeholder followed by "(Tab)". Pressing Tab in an empty input fills the input with it. Typed text is never replaced.
 
 ### Message queue while loading
 
@@ -261,10 +280,10 @@ sequenceDiagram
   Hist->>Hook: setSessionId(id)
   Hook->>Hook: abort current stream, clear state
   Hook->>API: GET /api/sessions/&lt;agentId&gt;/&lt;id&gt;
-  API->>DB: SELECT messages, status, resumeSeq
+  API->>DB: SELECT messages, status, turnStartSeq
   API-->>Hook: stamped messages
   alt status == running
-    Hook->>Hook: reconnectRunningSession → SSE or polling
+    Hook->>Hook: resumeRunningSession → followSessionStream from turnStartSeq
   else
     Hook->>Hook: setMessages(stamped) — done view
   end
@@ -298,17 +317,11 @@ Fix shape: key by message text + a generated id rather than positional index. Tr
 
 ### Concern 7 · ★ — `messageReady` lazy creation can lose the assistant bubble
 
-`connectStream` with `messageReady=false` only creates the assistant message on the first `text` event or `done` with `content`. If a session completes with no text output and `done` without `content` (e.g. a sub-agent that emits only tool calls and finishes), the user sees no assistant bubble at all — the cold-reconnect branch never runs the creator. The polling fallback handles this differently (always creates a bubble on first poll).
+`connectStream` with `messageReady=false` only creates the assistant message on the first `text`, `thinking` or `tool_call` event, or a `done` with `content`. If a replayed turn has only `tool_input` or `progress` events and ends with a `done` that has no `content`, the user sees no assistant bubble for that turn.
 
 Verifying: spec 06's group flow says members emit moments via tool calls and may have no final text. In group mode this goes through `useGroupChatSession`, not `connectStream`, so the bug surface is small. But sub-agent direct-chat sessions that produce only tool-call output would have this issue.
 
-Fix shape: also create the bubble on the first non-text event (tool_call, tool_input, progress), not just text/done-with-content.
-
-### Concern 8 · ★ — `connectStream` `after=<seq>` race with mid-replay events
-
-The reconnect URL is `?after=<lastSeqRef.current>`. While the GET response is being assembled on the server, new events may be appended to the session_events log with seq > after. The server's stream endpoint should atomically snapshot + subscribe, but no spec describes this contract. If the snapshot is racy, the client might miss events between `seq=after+1` and the moment the subscription actually starts.
-
-Fix shape: verify `/api/chat/stream/[sessionId]` handler does snapshot-then-subscribe atomically. If not, fix server-side. Not in the UI surface but worth flagging from here so the next person investigates.
+Fix shape: also create the bubble on the first `tool_input` or `progress` event.
 
 ### Concern 9 · ★ — `pendingQueue` doesn't survive page reload
 
@@ -324,7 +337,7 @@ Fix shape: persist to `localStorage` keyed by agentId. Restore in mount effect.
 - **`useRef Set` for group sender-bubble dedup across stream reconnects** — fixes the duplicate-bubble class of bugs that come from messages-state-based dedupe.
 - **`abortPermissions` scoped to per-query Set** — Spec 02 §5; never affects other tabs.
 - **`messageReady` lazy creation pattern** — solves the "(no response)" placeholder for cold reconnects with no buffered events. (Has Concern 7 edge case, but the base idea is sound.)
-- **Two reconnect strategies (SSE vs polling) chosen by `resumeHint` presence** — naturally falls through for Dove-triggered A2A sessions whose buffered SSE expired after 60s.
+- **Durable event log with ids that never reset** — one subscribe-then-replay endpoint serves reconnects for Dove, sub-agent and group chats, with no polling fallback and no buffer expiry.
 
 ## Related
 

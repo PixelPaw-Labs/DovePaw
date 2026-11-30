@@ -12,7 +12,7 @@ export async function DELETE() {
   for (const id of sessionRunner.getRunningSessionIds()) {
     deletedSessionIds.add(id);
   }
-  // Abort all subprocesses (triggers their finally-blocks which call clearSessionBuffer).
+  // Abort all subprocesses.
   // sessionRunner only knows about chat-POST-initiated sessions; launchd-triggered
   // scheduled runs live on the A2A server and need a separate cancelTask call.
   sessionRunner.abortAll();

@@ -11,6 +11,7 @@ export interface StreamEventContext {
   pendingToolNameRef: React.MutableRefObject<string | null>;
   setPendingPermissions: React.Dispatch<React.SetStateAction<ChatSsePermission[]>>;
   setPendingQuestions: React.Dispatch<React.SetStateAction<ChatSseQuestion[]>>;
+  setPromptSuggestion: (suggestion: string | null) => void;
 }
 
 export interface StreamEventCallbacks {
@@ -29,7 +30,7 @@ export interface StreamEventCallbacks {
 /**
  * Process a single SSE event for the ACTIVE session.
  *
- * Handles: permission, thinking, tool_call, tool_input, text, done, cancelled, error.
+ * Handles: permission, question, prompt_suggestion, thinking, tool_call, tool_input, text, done, cancelled, error.
  * NOT handled here (too hook-specific): session, progress, seq.
  *
  * Hook-specific side effects (e.g. sessionsRef updates) are injected via `callbacks`.
@@ -46,6 +47,7 @@ export function processActiveStreamEvent(
     pendingToolNameRef,
     setPendingPermissions,
     setPendingQuestions,
+    setPromptSuggestion,
   } = ctx;
 
   if (event.type === "permission") {
@@ -55,6 +57,11 @@ export function processActiveStreamEvent(
 
   if (event.type === "question") {
     setPendingQuestions((prev) => [...prev, event]);
+    return;
+  }
+
+  if (event.type === "prompt_suggestion") {
+    setPromptSuggestion(event.suggestion);
     return;
   }
 
