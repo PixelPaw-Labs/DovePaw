@@ -1,4 +1,5 @@
 import { defineConfig } from "vitest/config";
+import { isolatedTestEnv } from "./vitest.isolation";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -32,5 +33,6 @@ export default defineConfig({
     environment: "node",
     globals: true,
     passWithNoTests: true,
+    env: isolatedTestEnv(),
   },
 });
