@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { access, copyFile, chmod } from "node:fs/promises";
+import { access, copyFile, chmod, cp, readFile } from "node:fs/promises";
 import { exec, type ExecException } from "node:child_process";
 
 // Mock node modules before importing the module under test
@@ -20,6 +20,10 @@ vi.mock("node:fs/promises", () => ({
 vi.mock("node:child_process", () => ({
   exec: vi.fn(),
   execSync: vi.fn().mockReturnValue(Buffer.from("1000")),
+}));
+
+vi.mock("../bundle-utils.js", () => ({
+  externalPackagesInBundle: vi.fn().mockReturnValue([]),
 }));
 
 vi.mock("node:util", () => ({
@@ -409,6 +413,9 @@ describe("deployTriggerScript", () => {
     vi.clearAllMocks();
     // Reset module cache so the _deployTriggerScriptOnce singleton is cleared
     vi.resetModules();
+    vi.mocked(readFile).mockResolvedValue("{}");
+    const { externalPackagesInBundle } = await import("../bundle-utils.js");
+    vi.mocked(externalPackagesInBundle).mockReturnValue(["@a2a-js/sdk"]);
     const mod = await import("../installer.js");
     deployTriggerScript = mod.deployTriggerScript;
   });
@@ -452,6 +459,66 @@ describe("deployTriggerScript", () => {
 
     expect(copyFile).toHaveBeenCalledOnce();
     expect(chmod).toHaveBeenCalledOnce();
+  });
+
+  it("copies the packages the trigger bundle imports, as listed in the build metafile", async () => {
+    vi.mocked(access).mockResolvedValue(undefined);
+    const { externalPackagesInBundle } = await import("../bundle-utils.js");
+    vi.mocked(externalPackagesInBundle).mockReturnValue(["consola", "zod", "@a2a-js/sdk"]);
+
+    await deployTriggerScript();
+
+    expect(externalPackagesInBundle).toHaveBeenCalledWith("a2a-trigger");
+    const copied = vi
+      .mocked(cp)
+      .mock.calls.map((args) => String(args[1]).split("/cron/node_modules/")[1])
+      .toSorted();
+    expect(copied).toEqual(["@a2a-js/sdk", "consola", "zod"]);
+  });
+
+  it("fails loudly when the build metafile lists no packages for the trigger", async () => {
+    vi.mocked(access).mockResolvedValue(undefined);
+    const { externalPackagesInBundle } = await import("../bundle-utils.js");
+    vi.mocked(externalPackagesInBundle).mockReturnValue([]);
+
+    await expect(deployTriggerScript()).rejects.toThrow(/metafile/);
+  });
+});
+
+describe("copyNativePackages", () => {
+  let copyNativePackages: typeof import("../installer.js").copyNativePackages;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    ({ copyNativePackages } = await import("../installer.js"));
+  });
+
+  it("also copies the hoisted runtime dependencies of each package", async () => {
+    const manifests: Record<string, object> = {
+      "@a2a-js/sdk": { dependencies: { jose: "^6.2.3", nested: "^1.0.0" } },
+      jose: { dependencies: { "jose-dep": "^1.0.0" } },
+      "jose-dep": {},
+    };
+    vi.mocked(readFile).mockImplementation(async (path) => {
+      const pkg = Object.keys(manifests).find((name) =>
+        (path as string).endsWith(`/node_modules/${name}/package.json`),
+      );
+      if (!pkg) throw new Error("ENOENT");
+      return JSON.stringify(manifests[pkg]);
+    });
+    vi.mocked(access).mockImplementation(async (path) => {
+      if ((path as string).endsWith("/@a2a-js/sdk/node_modules/jose")) throw new Error("ENOENT");
+      if ((path as string).endsWith("/jose/node_modules/jose-dep")) throw new Error("ENOENT");
+    });
+
+    await copyNativePackages(["@a2a-js/sdk"]);
+
+    const copied = vi
+      .mocked(cp)
+      .mock.calls.map((args) => String(args[1]).split("/cron/node_modules/")[1])
+      .toSorted();
+    expect(copied).toEqual(["@a2a-js/sdk", "jose", "jose-dep"]);
   });
 });
 

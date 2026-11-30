@@ -187,16 +187,17 @@ The label slug is `slugifyJobLabel(label)` — lowercase, non-alphanum collapsed
 ```text
 ~/.dovepaw/cron/
 ├── a2a-trigger.mjs                — bundled trigger script (single source for all agents)
-├── node_modules/
-│   ├── @a2a-js/sdk/               — A2A client SDK
-│   ├── undici/                    — required by @a2a-js/sdk for streaming fetch
-│   └── uuid/                      — A2A message IDs
+├── node_modules/                  — packages the bundles import at runtime, shared by the trigger and every agent
+│   ├── @a2a-js/sdk/  (+ jose/)    — A2A client SDK and its own dependencies
+│   ├── undici/                    — streaming fetch for the A2A client
+│   ├── consola/                   — trigger logging
+│   └── zod/                       — trigger config validation
 └── <agentName>.mjs                — bundled agent code (when needed by main.ts agents)
 ```
 
 `deployAgentScript()` only deploys agents whose entry file is TypeScript (`isCompiledAgentScript`, the same rule `buildTsupEntries` uses). Shell, Python and Ruby agents are skipped up front, so a missing `.mjs` only triggers `npm run build` for a TypeScript agent; scheduled installs run every agent in parallel, and parallel builds collide while redeploying `~/.dovepaw/sdk/`.
 
-`deployTriggerScript()` from [`lib/installer.ts`](../../lib/installer.ts) runs once at install time. `copyNativePackages` deploys the SDK plus its peers. Note that the trigger script is **not** rebuilt on every agent change — only when the trigger source itself changes, which is rare.
+`deployTriggerScript()` from [`lib/installer.ts`](../../lib/installer.ts) runs once at install time. tsup leaves every package listed under `dependencies` in `package.json` out of the bundle, so the trigger needs those packages beside it in `node_modules/`. The deploy reads them from the build's esbuild metafile (`dist/metafile-esm.json`, written on every build because `tsup.config.ts` sets `metafile: true`) through `externalPackagesInBundle("a2a-trigger")` in [`lib/bundle-utils.ts`](../../lib/bundle-utils.ts), the same helper agent installs use. `copyNativePackages` then copies each package together with the dependencies hoisted to `DovePaw/node_modules` (for example `jose` for `@a2a-js/sdk`). If the metafile lists no packages for the trigger, the deploy throws rather than leaving the trigger unable to start. Note that the trigger script is **not** rebuilt on every agent change — only when the trigger source itself changes, which is rare.
 
 ## 11. Cron-specific quirks (Linux)
 

@@ -18,5 +18,6 @@ export default defineConfig({
   target: "node24",
   banner: { js: "#!/usr/bin/env node" },
   outExtension: () => ({ js: ".mjs" }),
+  metafile: true,
   clean: true,
 });
