@@ -239,6 +239,15 @@ export async function linkAgents(): Promise<void> {
   }
 }
 
+/** Symlink DovePaw's zod into ~/.dovepaw/plugins/node_modules/ so every plugin agent resolves it from the parent folder. */
+export async function linkPluginSharedPackages(): Promise<void> {
+  const nm = join(PLUGINS_DIR, "node_modules");
+  await mkdir(nm, { recursive: true });
+  const zodLink = join(nm, "zod");
+  await rm(zodLink, { recursive: true, force: true });
+  await symlink(agentNodeModule("zod"), zodLink);
+}
+
 /** Symlink a plugin's skills into the configured skill target directories (defaults to Claude, Codex, Antigravity). */
 export async function linkPluginSkills(
   pluginDir: string,

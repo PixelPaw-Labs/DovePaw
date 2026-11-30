@@ -568,3 +568,39 @@ describe("deployAgentScript", () => {
     expect(copyFile).toHaveBeenCalledOnce();
   });
 });
+
+describe("linkPluginSharedPackages", () => {
+  let linkPluginSharedPackages: typeof import("../installer.js").linkPluginSharedPackages;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    ({ linkPluginSharedPackages } = await import("../installer.js"));
+  });
+
+  it("links only zod into ~/.dovepaw/plugins/node_modules so every plugin resolves it", async () => {
+    const { symlink } = await import("node:fs/promises");
+    const { AGENTS_ROOT, PLUGINS_DIR } = await import("../paths.js");
+
+    await linkPluginSharedPackages();
+
+    expect(vi.mocked(symlink).mock.calls).toEqual([
+      [`${AGENTS_ROOT}/node_modules/zod`, `${PLUGINS_DIR}/node_modules/zod`],
+    ]);
+  });
+
+  it("removes an existing link before symlinking", async () => {
+    const { rm, symlink } = await import("node:fs/promises");
+    const { PLUGINS_DIR } = await import("../paths.js");
+
+    await linkPluginSharedPackages();
+
+    expect(rm).toHaveBeenCalledWith(`${PLUGINS_DIR}/node_modules/zod`, {
+      recursive: true,
+      force: true,
+    });
+    expect(vi.mocked(rm).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(symlink).mock.invocationCallOrder[0],
+    );
+  });
+});
