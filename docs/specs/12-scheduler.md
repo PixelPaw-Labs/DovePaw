@@ -212,6 +212,7 @@ The label slug is `slugifyJobLabel(label)` — lowercase, non-alphanum collapsed
 - `RunAtLoad` defaults to `false` — set per job to fire immediately on load.
 - `ProcessType` is `Interactive` so the job is treated as user-foreground work (priority and resource policies).
 - The shell invocation is `/bin/zsh -l -c "<cmd>"` so `~/.zshrc` initialisation (asdf, node version) runs before the trigger script.
+- `WorkingDirectory` is the DovePaw repo (`AGENTS_ROOT`), so the asdf `node` shim runs the version pinned in the repo's `.tool-versions` rather than the global one in `~/.tool-versions`. Existing plists only pick this up when they are rewritten (reinstall the agent or its jobs).
 
 ## 13. Bugs / flaws / open concerns
 
