@@ -33,6 +33,8 @@ export type ChatSseDone = { type: "done"; content?: string };
 export type ChatSseCancelled = { type: "cancelled" };
 
 /** Live progress from a downstream A2A task — emitted during await_* polling. */
+export type ChatSsePromptSuggestion = { type: "prompt_suggestion"; suggestion: string };
+
 export type ChatSseProgress = { type: "progress"; result: StreamedResult };
 
 /**
@@ -103,6 +105,7 @@ export type ChatSseEvent =
   | ChatSseToolInput
   | ChatSseError
   | ChatSseProgress
+  | ChatSsePromptSuggestion
   | ChatSseCancelled
   | ChatSseDone
   | ChatSsePermission

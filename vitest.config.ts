@@ -1,4 +1,5 @@
 import { defineConfig } from "vitest/config";
+import { isolatedTestEnv } from "./vitest.isolation";
 import react from "@vitejs/plugin-react";
 import { resolve } from "path";
 
@@ -12,6 +13,7 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     setupFiles: [],
+    env: isolatedTestEnv(),
     alias: {
       "@": chatbot,
       "@@": root,

@@ -1,79 +1,48 @@
 /**
  * GET /api/groups/stream/:groupContextId
  *
- * SSE endpoint that streams all member agent events for a group task.
- * Uses the same buffered session-events system as individual agent sessions,
- * so late-connecting clients get a replay of missed events.
+ * SSE endpoint that streams all member agent events for a group task: replays the
+ * group's event log after `Last-Event-ID` / `?after=`, then tails live events.
  * Each SSE data payload is { agentId, text, type } (GroupStreamEvent shape).
  */
 
-import { subscribeSession } from "@/lib/session-events";
-import type { ChatSseGroupMember, ChatSseAgentStatus } from "@/lib/chat-sse";
+import type { ChatSseEvent } from "@/lib/chat-sse";
+import { parseResumeCursor, sessionEventStream, SSE_HEADERS } from "@/lib/session-stream";
 
 export const maxDuration = 86400;
 
-const SSE_HEADERS = {
-  "Content-Type": "text/event-stream",
-  "Cache-Control": "no-cache",
-  Connection: "keep-alive",
-} as const;
-
-function encodeAgentStatus(event: ChatSseAgentStatus): string {
-  return `data: ${JSON.stringify({ type: "agent_status", agentKey: event.agentKey, id: event.id, status: event.status })}\n\n`;
+function encodeGroupEvent(event: ChatSseEvent): unknown {
+  if (event.type === "agent_status") {
+    return { type: "agent_status", agentKey: event.agentKey, id: event.id, status: event.status };
+  }
+  if (event.type === "group_member") {
+    const rawSeq = (event as Record<string, unknown>).seq;
+    return {
+      agentId: event.agentId,
+      text: event.text,
+      type: event.done ? "done" : "progress",
+      sessionId: event.sessionId,
+      isSender: event.isSender,
+      seq: typeof rawSeq === "number" ? rawSeq : undefined,
+    };
+  }
+  return null;
 }
 
-function encodeGroupMember(event: ChatSseGroupMember): string {
-  const rawSeq = (event as Record<string, unknown>).seq;
-  return `data: ${JSON.stringify({
-    agentId: event.agentId,
-    text: event.text,
-    type: event.done ? "done" : "progress",
-    sessionId: event.sessionId,
-    isSender: event.isSender,
-    seq: typeof rawSeq === "number" ? rawSeq : undefined,
-  })}\n\n`;
-}
-
-export function GET(request: Request, { params }: { params: Promise<{ groupContextId: string }> }) {
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      const { groupContextId } = await params;
-      const encoder = new TextEncoder();
-
-      const enqueueEvent = (event: ReturnType<typeof subscribeSession>[number]) => {
-        try {
-          if (event.type === "group_member") {
-            controller.enqueue(encoder.encode(encodeGroupMember(event)));
-          } else if (event.type === "agent_status") {
-            controller.enqueue(encoder.encode(encodeAgentStatus(event)));
-          }
-        } catch {
-          // controller already closed
-        }
-      };
-
-      const onEvent = (event: ReturnType<typeof subscribeSession>[number]) => {
-        enqueueEvent(event);
-      };
-
-      const buffer = subscribeSession(groupContextId, onEvent, request.signal);
-      for (const event of buffer) {
-        enqueueEvent(event);
-      }
-
-      request.signal.addEventListener(
-        "abort",
-        () => {
-          try {
-            controller.close();
-          } catch {
-            // already closed
-          }
-        },
-        { once: true },
-      );
-    },
-  });
-
-  return new Response(stream, { headers: SSE_HEADERS });
+export async function GET(
+  request: Request,
+  { params }: { params: Promise<{ groupContextId: string }> },
+) {
+  const { groupContextId } = await params;
+  return new Response(
+    sessionEventStream({
+      sessionId: groupContextId,
+      after: parseResumeCursor(request),
+      signal: request.signal,
+      isLive: () => true,
+      encode: encodeGroupEvent,
+      closeOnTerminal: false,
+    }),
+    { headers: SSE_HEADERS },
+  );
 }

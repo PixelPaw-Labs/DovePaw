@@ -110,6 +110,8 @@ export async function consumeQueryEvents(
       }
     } else if (event.type === "result" && event.subtype === "success") {
       dispatcher.onFinalOutput(event.result);
+    } else if (event.type === "prompt_suggestion") {
+      dispatcher.onPromptSuggestion(event.suggestion);
     }
   }
   return sessionId;

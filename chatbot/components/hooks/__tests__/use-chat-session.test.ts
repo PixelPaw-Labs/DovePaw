@@ -66,6 +66,31 @@ describe("useChatSession", () => {
     expect(text(result.current.messages[1])).toBe("pong");
   });
 
+  it("offers the SDK's next-prompt suggestion and clears it on the next send", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: null }), { status: 200 }))
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          { type: "text", content: "pong" },
+          { type: "prompt_suggestion", suggestion: "ping again" },
+          { type: "done" },
+        ]),
+      )
+      .mockResolvedValueOnce(makeSseResponse([{ type: "done", content: "ok" }]));
+
+    const { result } = renderHook(() => useChatSession("dove"));
+
+    await act(async () => {
+      await result.current.sendMessage("ping");
+    });
+    expect(result.current.promptSuggestion).toBe("ping again");
+
+    await act(async () => {
+      await result.current.sendMessage("ping again");
+    });
+    expect(result.current.promptSuggestion).toBeNull();
+  });
+
   it("sendMessage sets isLoading while running", async () => {
     let resolveStream!: (v: Response) => void;
     const pending = new Promise<Response>((r) => {
@@ -297,7 +322,7 @@ describe("useChatSession", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: null }), { status: 200 }))
       .mockResolvedValueOnce(
         new Response(
-          JSON.stringify({ messages: dbMessages, progress: [], resumeSeq: 0, status: "done" }),
+          JSON.stringify({ messages: dbMessages, progress: [], turnStartSeq: 0, status: "done" }),
           { status: 200 },
         ),
       );
@@ -313,13 +338,10 @@ describe("useChatSession", () => {
     expect(result.current.messages).toHaveLength(2);
   });
 
-  it("setSessionId reconnects via SSE when resumeHint is available", async () => {
+  it("setSessionId replays the running turn from turnStartSeq instead of the partial saved reply", async () => {
     const dbMessages = [
-      {
-        id: "a1",
-        role: "assistant",
-        segments: [{ type: "text", content: "partial response" }],
-      },
+      { id: "u1", role: "user", segments: [{ type: "text", content: "hello" }] },
+      { id: "a1", role: "assistant", segments: [{ type: "text", content: "partial resp" }] },
     ];
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: null }), { status: 200 }))
@@ -328,56 +350,107 @@ describe("useChatSession", () => {
           JSON.stringify({
             messages: dbMessages,
             progress: [],
-            resumeSeq: 3,
+            turnStartSeq: 7,
             status: "running",
           }),
           { status: 200 },
         ),
       )
       .mockResolvedValueOnce(
-        makeSseResponse([{ type: "result", content: "running result" }, { type: "done" }]),
+        makeSseResponse([
+          { type: "text", content: "partial response, finished", seq: 8 },
+          { type: "done", seq: 9 },
+        ]),
       );
 
     const { result } = renderHook(() => useChatSession("dove"));
 
     await act(async () => {
       void result.current.setSessionId("running-sess");
-      await new Promise((r) => setTimeout(r, 20));
     });
-
-    await waitFor(() => !result.current.isLoading);
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
 
     const streamCalls = vi
       .mocked(fetch)
       .mock.calls.filter((c) => typeof c[0] === "string" && c[0].includes("/api/chat/stream/"));
-    expect(streamCalls).toHaveLength(1);
+    expect(streamCalls.map((c) => c[0])).toEqual(["/api/chat/stream/running-sess?after=7"]);
+    expect(result.current.messages.map((m) => [m.role, text(m)])).toEqual([
+      ["user", "hello"],
+      ["assistant", "partial response, finished"],
+    ]);
   });
 
-  it("setSessionId reconnects via polling when no resumeHint (A2A session)", async () => {
+  it("setSessionId shows the stop state while a running turn has produced nothing yet", async () => {
+    let releaseStream!: (r: Response) => void;
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: null }), { status: 200 }))
       .mockResolvedValueOnce(
         new Response(
-          JSON.stringify({ messages: [], progress: [], resumeSeq: 0, status: "running" }),
+          JSON.stringify({ messages: [], progress: [], turnStartSeq: 0, status: "running" }),
           { status: 200 },
         ),
-      );
+      )
+      .mockReturnValueOnce(new Promise<Response>((r) => (releaseStream = r)));
 
-    const { result } = renderHook(() => useChatSession("my-agent"));
+    const { result } = renderHook(() => useChatSession("dove"));
 
     await act(async () => {
       void result.current.setSessionId("running-sess");
-      await new Promise((r) => setTimeout(r, 20));
     });
 
-    // isLoading must be true — STOP button / 5-dots must be visible
-    expect(result.current.isLoading).toBe(true);
+    await waitFor(() => expect(result.current.isLoading).toBe(true));
+    expect(result.current.messages).toHaveLength(0);
 
-    // No SSE stream fetch — startPolling is used instead
+    await act(async () => {
+      releaseStream(makeSseResponse([{ type: "done", seq: 1 }]));
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+  });
+
+  it("sendMessage picks up from the last seq when the connection drops mid-turn", async () => {
+    const encoder = new TextEncoder();
+    let pulls = 0;
+    const droppingBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulls++ > 0) {
+          controller.error(new TypeError("network error"));
+          return;
+        }
+        controller.enqueue(
+          encoder.encode(
+            [
+              { type: "session", sessionId: "sess-9", seq: 1 },
+              { type: "text", content: "hel", seq: 2 },
+            ]
+              .map((e) => `id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`)
+              .join(""),
+          ),
+        );
+      },
+    });
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: null }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(droppingBody, { status: 200 }))
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          { type: "text", content: "hel", seq: 2 },
+          { type: "text", content: "lo", seq: 3 },
+          { type: "done", seq: 4 },
+        ]),
+      );
+
+    const { result } = renderHook(() => useChatSession("dove"));
+
+    await act(async () => {
+      await result.current.sendMessage("hi");
+    });
+
     const streamCalls = vi
       .mocked(fetch)
       .mock.calls.filter((c) => typeof c[0] === "string" && c[0].includes("/api/chat/stream/"));
-    expect(streamCalls).toHaveLength(0);
+    expect(streamCalls.map((c) => c[0])).toEqual(["/api/chat/stream/sess-9?after=2"]);
+    expect(text(result.current.messages.at(-1))).toBe("hello");
+    expect(result.current.isLoading).toBe(false);
   });
 
   // ─── Pending queue drain ────────────────────────────────────────────────────

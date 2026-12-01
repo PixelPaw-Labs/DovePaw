@@ -1,3 +1,4 @@
+import { DOVEPAW_DIR } from "@@/lib/paths";
 import { existsSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -25,8 +26,8 @@ describe("paths", () => {
     expect(TSX_BIN).toContain("tsx");
   });
 
-  it("PORTS_FILE is inside ~/.dovepaw/ and follows .ports.<port>.json naming", () => {
-    expect(PORTS_FILE).toContain(".dovepaw");
+  it("PORTS_FILE is inside the data dir and follows .ports.<port>.json naming", () => {
+    expect(PORTS_FILE.startsWith(DOVEPAW_DIR)).toBe(true);
     expect(basename(PORTS_FILE)).toMatch(/^\.ports\.\d+\.json$/);
   });
 });

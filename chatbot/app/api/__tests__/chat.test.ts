@@ -66,6 +66,9 @@ vi.mock("@@/lib/agents-config", () => ({
 vi.mock("@@/lib/paths", () => ({
   LAUNCH_AGENTS_DIR: "/mock/launch",
   DOVEPAW_DIR: "/mock/dovepaw",
+  SKILLS_ROOT: "/mock/skills",
+  CODEX_SKILLS_ROOT: "/mock/codex-skills",
+  ANTIGRAVITY_SKILLS_ROOT: "/mock/antigravity-skills",
   DOVEPAW_TMP_DIR: "/mock/dovepaw/tmp",
   GROUP_TASKS_DIR: "/mock/dovepaw/group-tasks",
   groupTasksFile: (id: string) => `/mock/dovepaw/group-tasks/${id}.json`,

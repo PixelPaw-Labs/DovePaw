@@ -1,6 +1,6 @@
 import type { AgentDef } from "../agents";
 import type { AgentSchedule, ScheduledJob } from "../agents-config-schemas";
-import { A2A_TRIGGER_SCRIPT, agentPersistentLogDir } from "../paths";
+import { A2A_TRIGGER_SCRIPT, AGENTS_ROOT, agentPersistentLogDir } from "../paths";
 
 function escapeXml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -141,7 +141,7 @@ export function generatePlist(config: AgentDef, home: string): string {
   }
 
   // WorkingDirectory
-  sections.push("    <key>WorkingDirectory</key>", `    <string>${home}</string>`);
+  sections.push("    <key>WorkingDirectory</key>", `    <string>${AGENTS_ROOT}</string>`);
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -193,7 +193,7 @@ export function generateJobPlist(config: AgentDef, job: ScheduledJob, home: stri
     sections.push(schedule);
   }
 
-  sections.push("    <key>WorkingDirectory</key>", `    <string>${home}</string>`);
+  sections.push("    <key>WorkingDirectory</key>", `    <string>${AGENTS_ROOT}</string>`);
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

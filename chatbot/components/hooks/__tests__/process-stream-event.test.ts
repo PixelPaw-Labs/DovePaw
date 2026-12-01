@@ -17,6 +17,7 @@ function makeCtx(overrides?: Partial<StreamEventContext>): StreamEventContext {
     pendingToolNameRef: { current: null },
     setPendingPermissions: vi.fn(),
     setPendingQuestions: vi.fn(),
+    setPromptSuggestion: vi.fn(),
     ...overrides,
   };
 }
@@ -157,5 +158,14 @@ describe("processActiveStreamEvent — unknown event types", () => {
       warn.mockRestore();
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe("processActiveStreamEvent — prompt_suggestion", () => {
+  it("offers the suggestion as the next prompt", () => {
+    const ctx = makeCtx();
+    processActiveStreamEvent({ type: "prompt_suggestion", suggestion: "Run the tests" }, "a1", ctx);
+    expect(ctx.setPromptSuggestion).toHaveBeenCalledWith("Run the tests");
+    expect(ctx.updateActiveMessages).not.toHaveBeenCalled();
   });
 });

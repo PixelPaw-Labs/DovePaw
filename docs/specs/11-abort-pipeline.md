@@ -116,6 +116,7 @@ sequenceDiagram
   DB->>DB: UPDATE active_sessions SET context_id=NULL
   DB->>DB: DELETE FROM dove_agent_contexts WHERE orchestrator_session_id=?
   DB->>DB: DELETE FROM dove_agent_contexts WHERE subagent_a2a_context_id=?
+  DB->>DB: DELETE FROM session_events WHERE session_id=?
   alt agent_id starts with "group:"
     DB->>DB: provider.delete(sessionId, workspacePath)
   end
@@ -128,14 +129,14 @@ In the POST finally block, the `deletedSessionIds.has(cleanupId)` check makes th
 
 Source-of-truth for "what does each operation touch?"
 
-| Operation                               | Subprocess controller aborted | Session row in DB         | Workspace dir | Memory provider | dove_agent_contexts   | session-events buffer | active_sessions.context_id | agentContextRegistry cache |
+| Operation                               | Subprocess controller aborted | Session row in DB         | Workspace dir | Memory provider | dove_agent_contexts   | session_events log    | active_sessions.context_id | agentContextRegistry cache |
 | --------------------------------------- | ----------------------------- | ------------------------- | ------------- | --------------- | --------------------- | --------------------- | -------------------------- | -------------------------- |
-| **PATCH STOP**                          | ✅                            | status → `cancelled`      | ❌ preserved¹ | ❌ untouched    | ❌ preserved          | ❌ kept (60s TTL)     | ❌ preserved               | ❌ preserved               |
-| **DELETE method=delete**                | ✅                            | row gone                  | ❌ preserved² | ✅ if group     | ✅ cascaded both ways | ✅ cleared            | ✅ NULL'd                  | ✅ removed                 |
+| **PATCH STOP**                          | ✅                            | status → `cancelled`      | ❌ preserved¹ | ❌ untouched    | ❌ preserved          | ❌ kept               | ❌ preserved               | ❌ preserved               |
+| **DELETE method=delete**                | ✅                            | row gone                  | ❌ preserved² | ✅ if group     | ✅ cascaded both ways | ✅ deleted            | ✅ NULL'd                  | ✅ removed                 |
 | **DELETE method=stop**                  | ✅                            | status → `cancelled`      | ❌ preserved¹ | ❌ untouched    | ❌ preserved          | ❌ kept               | ❌ preserved               | ❌ preserved               |
-| **Session ended normally**              | (n/a — finished)              | status → `done`           | ❌ preserved  | ❌ untouched    | persisted             | kept (60s TTL)        | preserved                  | persisted to DB            |
+| **Session ended normally**              | (n/a — finished)              | status → `done`           | ❌ preserved  | ❌ untouched    | persisted             | kept                  | preserved                  | persisted to DB            |
 | **SIGTERM / exit**                      | ✅ best-effort (`abortAll`)   | status untouched here³    | ❌ untouched  | ❌ untouched    | untouched             | untouched             | untouched                  | untouched                  |
-| **Next.js boot — `closeStaleSessions`** | (n/a)                         | every `running` → `done`⁴ | untouched     | untouched       | untouched             | gone (new process)    | untouched                  | gone (new process)         |
+| **Next.js boot — `closeStaleSessions`** | (n/a)                         | every `running` → `done`⁴ | untouched     | untouched       | untouched             | kept                  | untouched                  | gone (new process)         |
 
 ¹ `cancelTask()` aborts the controller only — workspace is **not** deleted. Resume path is intact.
 ² `deleteSession` in the DB layer does not touch the workspace directly; workspace cleanup is handled separately per provider (group workspaces only, via `provider.delete`).

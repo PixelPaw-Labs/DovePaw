@@ -20,6 +20,7 @@ function mockDispatcher(): QueryResponseDispatcher {
     onArtifact: vi.fn(),
     onFinalOutput: vi.fn(),
     onTaskProgress: vi.fn(),
+    onPromptSuggestion: vi.fn(),
   };
 }
 
@@ -228,5 +229,19 @@ describe("onFinalOutput", () => {
     const d = mockDispatcher();
     await consumeQueryEvents(events({ type: "result", subtype: "error" }), d);
     expect(d.onFinalOutput).not.toHaveBeenCalled();
+  });
+});
+
+describe("onPromptSuggestion", () => {
+  it("forwards the SDK's predicted next prompt", async () => {
+    const d = mockDispatcher();
+    await consumeQueryEvents(
+      events(
+        { type: "result", subtype: "success", result: "done" },
+        { type: "prompt_suggestion", suggestion: "Now deploy it", uuid: "u1", session_id: "s1" },
+      ),
+      d,
+    );
+    expect(d.onPromptSuggestion).toHaveBeenCalledWith("Now deploy it");
   });
 });

@@ -32,6 +32,9 @@ vi.mock("@@/lib/paths", () => {
   return {
     LAUNCH_AGENTS_DIR: "/mock/launch-agents",
     DOVEPAW_DIR: "/mock/dovepaw",
+      SKILLS_ROOT: "/mock/skills",
+    CODEX_SKILLS_ROOT: "/mock/codex-skills",
+    ANTIGRAVITY_SKILLS_ROOT: "/mock/antigravity-skills",
     GROUP_WORKSPACE_ROOT: os.tmpdir(),
     GROUP_TASKS_DIR: groupTasksDir,
     groupTasksFile: (id: string) => path.join(groupTasksDir, `${id}.json`),

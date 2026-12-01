@@ -68,6 +68,7 @@ Key correctness moves:
 - **`upsertAgentSettings` reads the existing file before re-linking** so user customisations (repos, envVars values, locked, notifications) are preserved on plugin update.
 - **`pluginPath` is omitted from disk** — derived from the symlink target at read time. Avoids machine-specific paths leaking into committed plugin repos.
 - **`linkAgentSdkToPlugin`** links DovePaw's compiled `@dovepaw/agent-sdk` into the plugin's `node_modules` so the plugin can import it without redownloading.
+- **`linkPluginSharedPackages`** symlinks DovePaw's `zod` into `~/.dovepaw/plugins/node_modules/`, the same named-package pattern `deployAgentSdk` uses for `~/.dovepaw/sdk/node_modules/`. Node resolves a package from the plugin's `node_modules` first and then from the parent folder, so every plugin agent can import `zod` without declaring it, while a version a plugin installs itself still takes precedence. Only listed packages are shared. Per-plugin `npm install` never touches the parent folder. It runs at setup and Electron start, next to `linkAgents`.
 
 ## 3. Registry — `plugins.json`
 

@@ -1,6 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { dirname, join, isAbsolute } from "node:path";
 
+import { DOVEPAW_DIR } from "./data-dir";
+
+export * from "./data-dir";
 export * from "./plugin-paths";
 export * from "./group-paths";
 
@@ -20,8 +23,6 @@ function resolveAgentsRoot(): string {
 export const AGENTS_ROOT = resolveAgentsRoot();
 /** DovePaw/chatbot/public — Next.js static assets directory */
 export const CHATBOT_PUBLIC_DIR = join(AGENTS_ROOT, "chatbot", "public");
-/** ~/.dovepaw/ — user-scoped DovePaw data directory (outside the repo). Override with DOVEPAW_DATA_DIR for server deployments. */
-export const DOVEPAW_DIR = process.env.DOVEPAW_DATA_DIR ?? join(process.env.HOME!, ".dovepaw");
 /** ~/.dovepaw/settings.json — global settings (watched repositories, etc.) */
 export const SETTINGS_FILE = join(DOVEPAW_DIR, "settings.json");
 /** ~/.dovepaw/agent-links.json — global agent communication link topology */

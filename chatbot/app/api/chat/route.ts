@@ -33,7 +33,6 @@ import { deleteSession, setSessionStatus } from "@/lib/db";
 import { enablePersistence, gracefulShutdown } from "@/lib/persistence";
 import { SessionManager } from "@/lib/session-manager";
 import { agentContextRegistry } from "@/lib/agent-context-registry";
-import { clearSessionBuffer } from "@/lib/session-events";
 import { deletedSessionIds } from "@/lib/deleted-session-ids";
 import { sessionRunner } from "@/lib/session-runner";
 import { randomUUID } from "node:crypto";
@@ -242,19 +241,12 @@ export async function POST(request: Request) {
           if (sessionRunner.isRunning(cleanupId)) {
             sessionRunner.complete(cleanupId);
           }
-          // Don't clear the buffer here — the "done"/"cancelled" event already
-          // published by publish() starts a 60s TTL timer in session-events.ts.
-          // Clearing eagerly kills the reconnect window for users who switch
-          // away mid-session and come back within a minute.
-        } else if (cleanupId) {
-          // Explicitly deleted — just clear the event buffer
-          deletedSessionIds.delete(cleanupId);
-          clearSessionBuffer(cleanupId);
         }
         // Wait for all background start_* subscriptions to finish streaming
         // before closing the SSE stream — otherwise their progress events
         // arrive after the stream is closed and are silently dropped.
         await Promise.allSettled(backgroundTasks);
+        if (cleanupId) deletedSessionIds.delete(cleanupId);
       }
     },
   );
