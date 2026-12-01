@@ -57,6 +57,7 @@ export interface ChatPaneProps {
   pendingPermissions: ChatSsePermission[];
   pendingQuestions: ChatSseQuestion[];
   pendingQueue: string[];
+  promptSuggestion: string | null;
   // session actions
   sendMessage: (content: string) => Promise<void>;
   cancelMessage: () => void;
@@ -78,6 +79,7 @@ export function ChatPane({
   pendingPermissions,
   pendingQuestions,
   pendingQueue,
+  promptSuggestion,
   sendMessage,
   cancelMessage,
   newSession,
@@ -358,6 +360,7 @@ export function ChatPane({
               isLoading={isLoading}
               pendingQueue={pendingQueue}
               onRemoveFromQueue={removeFromQueue}
+              promptSuggestion={promptSuggestion}
             />
             <p className="text-center mt-3 text-[10px] text-muted-foreground/40 font-medium tracking-widest uppercase">
               Secured by {doveDisplayName}&apos;s whiskers

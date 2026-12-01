@@ -22,7 +22,7 @@ import { mkdir, writeFile, rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createServersProcess, killAllServers, writeServersPidFile } from "../lib/server-manager";
-import { linkAgents } from "../lib/installer";
+import { linkAgents, linkPluginSharedPackages } from "../lib/installer";
 import {
   BROWSER_BRIDGE_PORT_FILE,
   DOVEPAW_DIR,
@@ -352,6 +352,7 @@ process.title = SERVICE_NAME;
 
 void app.whenReady().then(async () => {
   await linkAgents();
+  await linkPluginSharedPackages();
 
   // Set dock icon on macOS (dev mode doesn't pick up the bundled icns automatically)
   if (process.platform === "darwin" && app.dock) {

@@ -18,8 +18,8 @@ describe("paths", () => {
     expect(AGENTS_ROOT).not.toMatch(/Envato\/others$/);
   });
 
-  it("DOVEPAW_AGENT_STATE is under ~/.dovepaw/agents/state", () => {
-    expect(DOVEPAW_AGENT_STATE).toBe(join(process.env.HOME!, ".dovepaw/agents/state"));
+  it("DOVEPAW_AGENT_STATE is under the data dir's agents/state", () => {
+    expect(DOVEPAW_AGENT_STATE).toBe(join(DOVEPAW_DIR, "agents/state"));
   });
 
   it("agentPersistentStateDir returns dotted subdir under DOVEPAW_AGENT_STATE", () => {
@@ -32,8 +32,8 @@ describe("paths", () => {
     expect(agentPersistentStateDir("my-agent")).toMatch(/\/\.my-agent$/);
   });
 
-  it("DOVEPAW_AGENT_LOGS is under ~/.dovepaw/agents/logs", () => {
-    expect(DOVEPAW_AGENT_LOGS).toBe(join(process.env.HOME!, ".dovepaw/agents/logs"));
+  it("DOVEPAW_AGENT_LOGS is under the data dir's agents/logs", () => {
+    expect(DOVEPAW_AGENT_LOGS).toBe(join(DOVEPAW_DIR, "agents/logs"));
   });
 
   it("agentPersistentLogDir returns dotted subdir under DOVEPAW_AGENT_LOGS", () => {

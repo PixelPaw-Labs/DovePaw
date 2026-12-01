@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { generatePlist, generateJobPlist, jobPlistLabel, plistLabel } from "../plist-generate";
 import type { AgentDef } from "@@/lib/agents";
+import { AGENTS_ROOT } from "@@/lib/paths";
 import type { ScheduledJob } from "@@/lib/agents-config-schemas";
 import { Brain } from "lucide-react";
 
@@ -33,6 +34,19 @@ const HOME = "/Users/test";
 describe("plistLabel", () => {
   it("uses the agent name as the filename stem", () => {
     expect(plistLabel(BASE)).toBe("com.pixelpaw.scheduler.test-agent");
+  });
+});
+
+describe("WorkingDirectory", () => {
+  const workingDirectory = `<key>WorkingDirectory</key>\n    <string>${AGENTS_ROOT}</string>`;
+
+  it("runs agent plists from the DovePaw repo so the asdf node shim uses its .tool-versions", () => {
+    expect(generatePlist(BASE, HOME)).toContain(workingDirectory);
+  });
+
+  it("runs job plists from the DovePaw repo so the asdf node shim uses its .tool-versions", () => {
+    const job: ScheduledJob = { id: "abcd1234", label: "", instruction: "" };
+    expect(generateJobPlist(BASE, job, HOME)).toContain(workingDirectory);
   });
 });
 

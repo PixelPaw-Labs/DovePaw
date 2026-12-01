@@ -71,6 +71,7 @@ function makeProps(overrides: Partial<ChatPaneProps> = {}): ChatPaneProps {
     pendingPermissions: [],
     pendingQuestions: [],
     pendingQueue: [],
+    promptSuggestion: null,
     sendMessage: vi.fn(),
     cancelMessage: vi.fn(),
     newSession: vi.fn(),

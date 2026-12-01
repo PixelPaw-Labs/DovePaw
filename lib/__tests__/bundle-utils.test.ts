@@ -139,7 +139,7 @@ describe("externalPackagesInBundle (synthetic metafile)", () => {
 // ── Real metafile integration test ───────────────────────────────────────────
 
 describe("externalPackagesInBundle (real metafile — all agents)", () => {
-  const AGENTS_ROOT_REAL = join(import.meta.dirname, "../../..");
+  const AGENTS_ROOT_REAL = join(import.meta.dirname, "../..");
   const metafilePath = join(AGENTS_ROOT_REAL, "dist/metafile-esm.json");
   const opts = { metafilePath, agentsRoot: AGENTS_ROOT_REAL };
 

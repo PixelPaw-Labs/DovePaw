@@ -43,7 +43,8 @@ export interface SessionDetail {
   label: string;
   messages: SessionMessage[];
   progress: ProgressEntry[];
-  resumeSeq: number;
+  /** Event-log id the running turn's replay starts after (0 replays from the start). */
+  turnStartSeq: number;
   status: SessionStatus;
 }
 
@@ -56,7 +57,6 @@ export interface UpsertSessionArgs {
   progress: ProgressEntry[];
   subagentSessionId?: string;
   workspacePath?: string;
-  resumeSeq?: number;
   status?: SessionStatus;
   senderAgentId?: string;
 }
@@ -67,10 +67,6 @@ export interface SessionResumable {
   startedAt: string;
   label: string;
 }
-
-type SessionDetailResult =
-  | SessionDetail
-  | (Omit<SessionDetail, "resumeSeq"> & { resumeSeq?: number });
 
 let dbInstance: Database.Database | null = null;
 
@@ -108,14 +104,8 @@ function getDb(): Database.Database {
       subagent_a2a_context_id TEXT NOT NULL,
       PRIMARY KEY (orchestrator_session_id, manifest_key)
     );
-    CREATE TABLE IF NOT EXISTS session_events (
-      session_id  TEXT    NOT NULL,
-      seq         INTEGER NOT NULL,
-      payload     TEXT    NOT NULL,
-      created_at  TEXT    NOT NULL,
-      PRIMARY KEY (session_id, seq)
-    );
   `);
+  ensureSessionEventsTable(dbInstance);
   const pragmaResult = dbInstance.pragma("table_info(sessions)");
   const cols = Array.isArray(pragmaResult)
     ? pragmaResult.filter(
@@ -125,9 +115,6 @@ function getDb(): Database.Database {
   if (!cols.some((c) => c.name === "status")) {
     dbInstance.exec("ALTER TABLE sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'done'");
   }
-  if (!cols.some((c) => c.name === "resume_seq")) {
-    dbInstance.exec("ALTER TABLE sessions ADD COLUMN resume_seq INTEGER NOT NULL DEFAULT 0");
-  }
   if (!cols.some((c) => c.name === "sender_agent_id")) {
     dbInstance.exec("ALTER TABLE sessions ADD COLUMN sender_agent_id TEXT");
   }
@@ -135,6 +122,41 @@ function getDb(): Database.Database {
     dbInstance.exec("ALTER TABLE sessions ADD COLUMN group_message TEXT");
   }
   return dbInstance;
+}
+
+const SESSION_EVENTS_DDL = `
+  CREATE TABLE IF NOT EXISTS session_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT    NOT NULL,
+    payload     TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS session_events_session ON session_events (session_id, id);
+`;
+
+function tableColumns(db: Database.Database, table: string): string[] {
+  return db
+    .prepare("SELECT name FROM pragma_table_info(?)")
+    .pluck()
+    .all(table)
+    .filter((name): name is string => typeof name === "string");
+}
+
+function ensureSessionEventsTable(db: Database.Database): void {
+  if (!tableColumns(db, "session_events").includes("seq")) {
+    db.exec(SESSION_EVENTS_DDL);
+    return;
+  }
+  db.transaction(() => {
+    db.exec("ALTER TABLE session_events RENAME TO session_events_legacy");
+    db.exec(SESSION_EVENTS_DDL);
+    db.exec(`
+      INSERT INTO session_events (session_id, payload, created_at)
+      SELECT session_id, payload, created_at FROM session_events_legacy
+      ORDER BY session_id, seq
+    `);
+    db.exec("DROP TABLE session_events_legacy");
+  })();
 }
 
 function messageContentKey(m: SessionMessage): string {
@@ -177,9 +199,9 @@ export function upsertSession(args: UpsertSessionArgs): void {
   db.prepare(`
     INSERT INTO sessions (id, agent_id, started_at, label, messages, progress, updated_at,
                           subagent_session_id, workspace_path,
-                          orchestrator_session_id, subagent_a2a_context_id, resume_seq, status,
+                          orchestrator_session_id, subagent_a2a_context_id, status,
                           sender_agent_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       messages                = excluded.messages,
       progress                = excluded.progress,
@@ -188,7 +210,6 @@ export function upsertSession(args: UpsertSessionArgs): void {
       workspace_path          = COALESCE(excluded.workspace_path, sessions.workspace_path),
       orchestrator_session_id = COALESCE(sessions.orchestrator_session_id, excluded.orchestrator_session_id),
       subagent_a2a_context_id = COALESCE(sessions.subagent_a2a_context_id, excluded.subagent_a2a_context_id),
-      resume_seq              = COALESCE(NULLIF(excluded.resume_seq, 0), sessions.resume_seq),
       status                  = COALESCE(excluded.status, sessions.status),
       sender_agent_id         = COALESCE(sessions.sender_agent_id, excluded.sender_agent_id)
   `).run(
@@ -203,7 +224,6 @@ export function upsertSession(args: UpsertSessionArgs): void {
     args.workspacePath ?? null,
     orchestratorSessionId,
     subagentA2aContextId,
-    args.resumeSeq ?? 0,
     args.status ?? "done",
     args.senderAgentId ?? null,
   );
@@ -254,30 +274,47 @@ export function getRunningSessions(): Array<{ id: string; agentId: string }> {
     .map((r) => ({ id: r.id, agentId: r.agent_id }));
 }
 
-/**
- * Append an event to the per-session durable event log. The (session_id, seq)
- * pair is the primary key — duplicate inserts (same seq from a retry or a
- * concurrent writer) are silently ignored so callers can stay idempotent.
- */
-export function insertSessionEvent(sessionId: string, seq: number, payload: unknown): void {
-  getDb()
-    .prepare(
-      "INSERT OR IGNORE INTO session_events (session_id, seq, payload, created_at) VALUES (?, ?, ?, ?)",
-    )
-    .run(sessionId, seq, JSON.stringify(payload), new Date().toISOString());
+/** Appends an event to the session's event log and returns its id, which never resets. */
+export function insertSessionEvent(sessionId: string, payload: unknown): number {
+  const result = getDb()
+    .prepare("INSERT INTO session_events (session_id, payload, created_at) VALUES (?, ?, ?)")
+    .run(sessionId, JSON.stringify(payload), new Date().toISOString());
+  return Number(result.lastInsertRowid);
 }
 
-/** Reads events for a session with seq > afterSeq, ordered ascending. */
+export const SESSION_EVENT_PAGE_SIZE = 500;
+
+/** Reads up to one page of a session's events with id > afterSeq, oldest first. */
 export function readSessionEventsAfter(
   sessionId: string,
   afterSeq: number,
 ): Array<{ seq: number; event: unknown }> {
   return getDb()
-    .prepare<[string, number], { seq: number; payload: string }>(
-      "SELECT seq, payload FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+    .prepare<[string, number, number], { id: number; payload: string }>(
+      "SELECT id, payload FROM session_events WHERE session_id = ? AND id > ? ORDER BY id LIMIT ?",
     )
-    .all(sessionId, afterSeq)
-    .map((r) => ({ seq: r.seq, event: JSON.parse(r.payload) as unknown }));
+    .all(sessionId, afterSeq, SESSION_EVENT_PAGE_SIZE)
+    .map((r) => ({ seq: r.id, event: JSON.parse(r.payload) as unknown }));
+}
+
+export function lastSessionEventId(sessionId: string): number {
+  const row = getDb()
+    .prepare<[string], { id: number | null }>(
+      "SELECT MAX(id) AS id FROM session_events WHERE session_id = ?",
+    )
+    .get(sessionId);
+  return row?.id ?? 0;
+}
+
+/** Id of the session's last done/cancelled event, i.e. where the current turn's events begin. */
+export function lastTerminalSessionEventId(sessionId: string): number {
+  const row = getDb()
+    .prepare<[string], { id: number | null }>(
+      `SELECT MAX(id) AS id FROM session_events
+       WHERE session_id = ? AND json_extract(payload, '$.type') IN ('done', 'cancelled')`,
+    )
+    .get(sessionId);
+  return row?.id ?? 0;
 }
 
 export function setGroupMessage(sessionId: string, text: string): void {
@@ -381,7 +418,7 @@ export function listSessions(agentId: string): SessionInfo[] {
     }));
 }
 
-export function getSessionDetail(id: string): SessionDetailResult | null {
+export function getSessionDetail(id: string): SessionDetail | null {
   const db = getDb();
   const row = db
     .prepare<
@@ -393,12 +430,11 @@ export function getSessionDetail(id: string): SessionDetailResult | null {
         label: string;
         messages: string;
         progress: string;
-        resume_seq: number;
         status: string;
         sender_agent_id: string | null;
       }
     >(
-      "SELECT id, agent_id, started_at, label, messages, progress, resume_seq, status, sender_agent_id FROM sessions WHERE id = ?",
+      "SELECT id, agent_id, started_at, label, messages, progress, status, sender_agent_id FROM sessions WHERE id = ?",
     )
     .get(id);
   if (!row) return null;
@@ -415,7 +451,7 @@ export function getSessionDetail(id: string): SessionDetailResult | null {
     label: row.label,
     messages,
     progress: progressEntryArraySchema.parse(JSON.parse(row.progress)),
-    resumeSeq: row.resume_seq,
+    turnStartSeq: lastTerminalSessionEventId(row.id),
     status: toSessionStatus(row.status),
   };
 }
@@ -457,6 +493,7 @@ export async function deleteSession(id: string): Promise<void> {
     .get(id);
 
   db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+  db.prepare("DELETE FROM session_events WHERE session_id = ?").run(id);
   db.prepare("UPDATE active_sessions SET context_id = NULL WHERE context_id = ?").run(id);
   // Cascade to dove_agent_contexts: remove rows where this session was either the
   // orchestrator (Dove session deleted) or the subagent target (subagent session deleted).
@@ -472,6 +509,7 @@ export async function deleteSession(id: string): Promise<void> {
 export function deleteAllSessions(): void {
   const db = getDb();
   db.prepare("DELETE FROM sessions").run();
+  db.prepare("DELETE FROM session_events").run();
   db.prepare("UPDATE active_sessions SET context_id = NULL").run();
   db.prepare("DELETE FROM dove_agent_contexts").run();
 }

@@ -22,7 +22,9 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { z } from "zod";
 import type { AgentDef } from "./agents";
+import { externalPackagesInBundle } from "./bundle-utils";
 import { isCompiledAgentScript } from "./agents-config-schemas";
 import { agentPersistentLogDir } from "./paths";
 import {
@@ -100,7 +102,13 @@ async function doDeployTriggerScript(): Promise<void> {
   }
   await copyFile(src, A2A_TRIGGER_SCRIPT);
   await chmod(A2A_TRIGGER_SCRIPT, 0o755);
-  await copyNativePackages(["@a2a-js/sdk", "undici", "uuid"]);
+  const packages = externalPackagesInBundle("a2a-trigger");
+  if (packages.length === 0) {
+    throw new Error(
+      `No packages listed for a2a-trigger in ${AGENTS_DIST}/metafile-esm.json — rebuild with "npm run build"`,
+    );
+  }
+  await copyNativePackages(packages);
 }
 
 /**
@@ -108,8 +116,9 @@ async function doDeployTriggerScript(): Promise<void> {
  * Concurrent calls for the same package share one run; the promise is cleared after each run.
  */
 export async function copyNativePackages(packages: string[]): Promise<void> {
+  const withDependencies = await withHoistedDependencies(packages);
   await Promise.all(
-    packages.map((pkg) => {
+    withDependencies.map((pkg) => {
       if (!copyNativeOnceMap.has(pkg)) {
         copyNativeOnceMap.set(
           pkg,
@@ -119,6 +128,41 @@ export async function copyNativePackages(packages: string[]): Promise<void> {
       return copyNativeOnceMap.get(pkg)!;
     }),
   );
+}
+
+/** Adds every runtime dependency hoisted to DovePaw/node_modules; dependencies nested under a package are copied with it. */
+async function withHoistedDependencies(
+  packages: string[],
+  found = new Set<string>(),
+): Promise<string[]> {
+  const fresh = [...new Set(packages)].filter((pkg) => !found.has(pkg));
+  if (fresh.length === 0) return [...found];
+  for (const pkg of fresh) found.add(pkg);
+  const deps = (await Promise.all(fresh.map(hoistedDependencies))).flat();
+  return withHoistedDependencies(deps, found);
+}
+
+const packageManifestSchema = z.object({
+  dependencies: z.record(z.string(), z.string()).optional(),
+});
+
+async function hoistedDependencies(pkg: string): Promise<string[]> {
+  let manifest: string;
+  try {
+    manifest = await readFile(join(agentNodeModule(pkg), "package.json"), "utf-8");
+  } catch {
+    return [];
+  }
+  const deps = Object.keys(packageManifestSchema.parse(JSON.parse(manifest)).dependencies ?? {});
+  const nested = await Promise.all(
+    deps.map((dep) =>
+      access(join(agentNodeModule(pkg), "node_modules", dep)).then(
+        () => true,
+        () => false,
+      ),
+    ),
+  );
+  return deps.filter((_, i) => !nested[i]);
 }
 
 async function doCopyNativePackage(pkg: string): Promise<void> {
@@ -193,6 +237,15 @@ export async function linkAgents(): Promise<void> {
   } catch (e: unknown) {
     if (e instanceof Error && (e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
   }
+}
+
+/** Symlink DovePaw's zod into ~/.dovepaw/plugins/node_modules/ so every plugin agent resolves it from the parent folder. */
+export async function linkPluginSharedPackages(): Promise<void> {
+  const nm = join(PLUGINS_DIR, "node_modules");
+  await mkdir(nm, { recursive: true });
+  const zodLink = join(nm, "zod");
+  await rm(zodLink, { recursive: true, force: true });
+  await symlink(agentNodeModule("zod"), zodLink);
 }
 
 /** Symlink a plugin's skills into the configured skill target directories (defaults to Claude, Codex, Antigravity). */

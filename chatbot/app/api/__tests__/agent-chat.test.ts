@@ -1,7 +1,7 @@
 /**
  * Tests for POST /api/agent/[name]/chat
- * Verifies: 404 for unknown agents, 503 when servers not running,
- * and SSE streaming of A2A artifact events.
+ * Verifies: 404 for unknown agents, 503 when servers not running, and that the
+ * response replays the session's event log, which the A2A executor writes to.
  */
 
 import { describe, expect, it, vi, beforeEach } from "vitest";
@@ -18,7 +18,47 @@ const mockCreateFromUrl = vi.hoisted(() =>
   }),
 );
 
+// In-memory stand-in for the session event log + live bus.
+const fakeLog = vi.hoisted(() => {
+  const rows: Array<{ sessionId: string; seq: number; event: Record<string, unknown> }> = [];
+  const listeners = new Set<(sessionId: string, event: Record<string, unknown>) => void>();
+  return {
+    rows,
+    listeners,
+    publish(sessionId: string, event: Record<string, unknown>) {
+      const seq = rows.length + 1;
+      event.seq = seq;
+      rows.push({ sessionId, seq, event });
+      for (const l of listeners) l(sessionId, event);
+    },
+  };
+});
+
 // ─── Module mocks ─────────────────────────────────────────────────────────────
+
+vi.mock("@/lib/session-events", () => ({
+  publishSessionEvent: vi.fn((id: string, e: Record<string, unknown>) => fakeLog.publish(id, e)),
+  subscribeSession: vi.fn((id: string, onEvent: (e: unknown) => void, signal: AbortSignal) => {
+    const l = (sid: string, e: unknown) => sid === id && onEvent(e);
+    fakeLog.listeners.add(l);
+    signal.addEventListener("abort", () => fakeLog.listeners.delete(l), { once: true });
+  }),
+}));
+
+vi.mock("@/lib/db", () => ({
+  SESSION_EVENT_PAGE_SIZE: 500,
+  readSessionEventsAfter: vi.fn((id: string, after: number) =>
+    fakeLog.rows.filter((r) => r.sessionId === id && r.seq > after),
+  ),
+  lastSessionEventId: vi.fn((id: string) =>
+    Math.max(0, ...fakeLog.rows.filter((r) => r.sessionId === id).map((r) => r.seq)),
+  ),
+  getSessionStatus: vi.fn(() => "running"),
+  setSessionStatus: vi.fn(),
+  upsertSession: vi.fn(),
+  deleteSession: vi.fn(),
+  getSessionWorkspacePath: vi.fn(() => null),
+}));
 
 vi.mock("@@/lib/agents", () => ({
   AGENTS: [
@@ -54,6 +94,8 @@ import {
   taskEvent,
 } from "@/lib/__tests__/__fixtures__/a2a-events";
 import { readPortsManifest } from "@/a2a/lib/ports-manifest";
+import { publishSessionEvent } from "@/lib/session-events";
+import { setSessionStatus, upsertSession } from "@/lib/db";
 import { POST, DELETE } from "../agent/[name]/chat/route";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -81,11 +123,17 @@ async function drainStream(response: Response): Promise<string> {
   return chunks.join("");
 }
 
-function parseSseEvents(body: string): object[] {
+function parseSseEvents(body: string): Array<Record<string, unknown>> {
   return body
     .split("\n\n")
-    .filter((chunk) => chunk.startsWith("data: "))
-    .map((chunk) => JSON.parse(chunk.slice(6)));
+    .map((chunk) => chunk.split("\n").find((line) => line.startsWith("data: ")))
+    .filter((line): line is string => Boolean(line))
+    .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>);
+}
+
+/** What the A2A executor relays into the session log while the task runs. */
+function relay(sessionId: string, ...events: Array<Record<string, unknown>>) {
+  for (const event of events) fakeLog.publish(sessionId, event);
 }
 
 // ─── Stream factory ───────────────────────────────────────────────────────────
@@ -102,6 +150,8 @@ function makeStream(artifacts: Array<{ name: string; text: string }> = []) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fakeLog.rows.length = 0;
+  fakeLog.listeners.clear();
   mockSendMessageStream.mockReturnValue(makeStream());
   mockCreateFromUrl.mockResolvedValue({
     sendMessageStream: mockSendMessageStream,
@@ -148,99 +198,103 @@ describe("POST /api/agent/[name]/chat — SSE streaming", () => {
     const { request, params } = makeRequest("test-agent");
     const response = await POST(request, { params });
     expect(response.headers.get("Content-Type")).toBe("text/event-stream");
+    await response.body?.cancel();
   });
 
-  it("emits session event with task ID", async () => {
+  it("opens with a session event carrying the task's context ID", async () => {
     const { request, params } = makeRequest("test-agent");
     const response = await POST(request, { params });
-    const body = await drainStream(response);
-    const events = parseSseEvents(body);
-
-    const sessionEvent = events.find((e) => (e as { type: string }).type === "session");
-    expect(sessionEvent).toMatchObject({ type: "session", sessionId: "task-123" });
+    relay("task-123", { type: "done" });
+    const events = parseSseEvents(await drainStream(response));
+    expect(events[0]).toEqual({ type: "session", sessionId: "task-123" });
   });
 
-  it("maps stream artifact to text SSE event", async () => {
+  it("streams what the executor relays into the log, with ids, until done", async () => {
+    const { request, params } = makeRequest("test-agent");
+    const response = await POST(request, { params });
+    relay(
+      "task-123",
+      { type: "text", content: "hello world" },
+      { type: "tool_call", name: "Read" },
+      { type: "done", content: "task done" },
+    );
+    const body = await drainStream(response);
+    expect(body).toContain("id: 1\n");
+    expect(parseSseEvents(body).slice(1)).toEqual([
+      { type: "text", content: "hello world", seq: 1 },
+      { type: "tool_call", name: "Read", seq: 2 },
+      { type: "done", content: "task done", seq: 3 },
+    ]);
+  });
+
+  it("replays only the new turn when continuing an existing session", async () => {
+    relay("task-123", { type: "text", content: "earlier turn" }, { type: "done" });
+    const { request, params } = makeRequest("test-agent", {
+      message: "again",
+      sessionId: "task-123",
+    });
+    const response = await POST(request, { params });
+    relay("task-123", { type: "text", content: "new turn" }, { type: "done" });
+    const contents = parseSseEvents(await drainStream(response)).map((e) => e.content);
+    expect(contents).toContain("new turn");
+    expect(contents).not.toContain("earlier turn");
+  });
+
+  it("does not write A2A chat artifacts into the log itself, so replay has no duplicates", async () => {
     mockSendMessageStream.mockReturnValue(makeStream([{ name: "stream", text: "hello world" }]));
-
     const { request, params } = makeRequest("test-agent");
     const response = await POST(request, { params });
-    const body = await drainStream(response);
-    const events = parseSseEvents(body);
+    await vi.waitFor(() => expect(setSessionStatus).toHaveBeenCalled());
+    relay("task-123", { type: "done" });
+    await drainStream(response);
 
-    const textEvent = events.find((e) => (e as { type: string }).type === "text");
-    expect(textEvent).toMatchObject({ type: "text", content: "hello world" });
+    const published = vi.mocked(publishSessionEvent).mock.calls.map(([, e]) => e.type);
+    expect(published).not.toContain("text");
   });
 
-  it("maps thinking artifact to thinking SSE event", async () => {
-    mockSendMessageStream.mockReturnValue(makeStream([{ name: "thinking", text: "let me think" }]));
-
-    const { request, params } = makeRequest("test-agent");
+  it("marks the session running with the user's message and sender", async () => {
+    const { request, params } = makeRequest("test-agent", {
+      message: "hello",
+      sessionId: null,
+      senderAgentId: "dove",
+    });
     const response = await POST(request, { params });
-    const body = await drainStream(response);
-    const events = parseSseEvents(body);
-
-    const thinkingEvent = events.find((e) => (e as { type: string }).type === "thinking");
-    expect(thinkingEvent).toMatchObject({ type: "thinking", content: "let me think" });
-  });
-
-  it("maps tool-call artifact to tool_call SSE event", async () => {
-    mockSendMessageStream.mockReturnValue(makeStream([{ name: "tool-call", text: "Read" }]));
-
-    const { request, params } = makeRequest("test-agent");
-    const response = await POST(request, { params });
-    const body = await drainStream(response);
-    const events = parseSseEvents(body);
-
-    const toolCallEvent = events.find((e) => (e as { type: string }).type === "tool_call");
-    expect(toolCallEvent).toMatchObject({ type: "tool_call", name: "Read" });
-  });
-
-  it("maps tool-input artifact to tool_input SSE event", async () => {
-    mockSendMessageStream.mockReturnValue(
-      makeStream([{ name: "tool-input", text: '{"file":"/foo"}' }]),
+    expect(upsertSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "task-123",
+        agentId: "test-agent",
+        status: "running",
+        senderAgentId: "dove",
+        messages: [expect.objectContaining({ role: "user" })],
+      }),
     );
-
-    const { request, params } = makeRequest("test-agent");
-    const response = await POST(request, { params });
-    const body = await drainStream(response);
-    const events = parseSseEvents(body);
-
-    const toolInputEvent = events.find((e) => (e as { type: string }).type === "tool_input");
-    expect(toolInputEvent).toMatchObject({ type: "tool_input", content: '{"file":"/foo"}' });
+    await response.body?.cancel();
   });
 
-  it("maps final-output artifact to done event with content", async () => {
-    mockSendMessageStream.mockReturnValue(
-      makeStream([{ name: "final-output", text: "task done" }]),
-    );
-
+  it("marks the session done when the A2A task completes", async () => {
     const { request, params } = makeRequest("test-agent");
     const response = await POST(request, { params });
-    const body = await drainStream(response);
-    const events = parseSseEvents(body);
-
-    const doneEvent = events.find((e) => (e as { type: string }).type === "done");
-    expect(doneEvent).toMatchObject({ type: "done", content: "task done" });
+    await vi.waitFor(() => expect(setSessionStatus).toHaveBeenCalledWith("task-123", "done"));
+    await response.body?.cancel();
   });
 
-  it("emits done event at end of stream", async () => {
+  it("logs an error and a done event when the A2A stream fails", async () => {
+    mockSendMessageStream.mockImplementation(async function* () {
+      yield* a2aEvents(taskEvent("task-123"));
+      throw new Error("boom");
+    });
     const { request, params } = makeRequest("test-agent");
     const response = await POST(request, { params });
-    const body = await drainStream(response);
-    const events = parseSseEvents(body);
-
-    const doneEvent = events.find((e) => (e as { type: string }).type === "done");
-    expect(doneEvent).toMatchObject({ type: "done" });
+    const events = parseSseEvents(await drainStream(response));
+    expect(events).toContainEqual(expect.objectContaining({ type: "error", content: "boom" }));
+    expect(events.at(-1)).toMatchObject({ type: "done" });
   });
 
   it("sends message to A2A server on the correct port", async () => {
     const { request, params } = makeRequest("test-agent");
     const response = await POST(request, { params });
-    // Must drain the stream to trigger the async start() callback where ClientFactory is used
-    await drainStream(response);
-
     expect(mockCreateFromUrl).toHaveBeenCalledWith("http://localhost:5001");
+    await response.body?.cancel();
   });
 });
 

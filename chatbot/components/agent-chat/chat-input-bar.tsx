@@ -1,5 +1,6 @@
 "use client";
 
+import type { KeyboardEvent } from "react";
 import { Paperclip, SendHorizonal, Square, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -28,6 +29,7 @@ interface ChatInputBarProps {
   onRemoveFromQueue: (index: number) => void;
   isLoading: boolean;
   pendingQueue: string[];
+  promptSuggestion: string | null;
 }
 
 export function ChatInputBar({
@@ -36,9 +38,16 @@ export function ChatInputBar({
   onRemoveFromQueue,
   isLoading,
   pendingQueue,
+  promptSuggestion,
 }: ChatInputBarProps) {
   const handleSubmit = ({ text }: { text: string }) => {
     onSubmit(text);
+  };
+
+  const acceptSuggestion = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== "Tab" || !promptSuggestion || e.currentTarget.value) return;
+    e.preventDefault();
+    e.currentTarget.value = promptSuggestion;
   };
 
   return (
@@ -95,7 +104,10 @@ export function ChatInputBar({
               "py-[20px] pl-13 text-sm placeholder:text-muted-foreground/50 resize-none",
               isLoading ? "pr-56" : "pr-40",
             )}
-            placeholder="Meow… what do you need, Yang?"
+            placeholder={
+              promptSuggestion ? `${promptSuggestion}  (Tab)` : "Meow… what do you need, Yang?"
+            }
+            onKeyDown={acceptSuggestion}
           />
 
           {/* Stop + Send — absolute right, always both visible when loading */}

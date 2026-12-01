@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { AGENTS_ROOT, AGENTS_DIST } from "@@/lib/paths";
+import { AGENTS_ROOT, AGENTS_DIST } from "./paths";
 
 const importSchema = z.object({ path: z.string(), external: z.boolean().optional() });
 const metafileSchema = z.object({

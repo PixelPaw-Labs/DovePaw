@@ -1,19 +1,16 @@
 /**
  * Direct subagent chat route — POST → SSE
  *
- * Uses sendMessageStream + collectStreamResult (same as makeStartTool / main route)
- * so workspace/setup events are captured from the very start.
- *
- * collectStreamResult handles:
- *   onSnapshot  → workflow progress SSE (delta tracking)
- *   onArtifact  → chat SSE (text/thinking/tool_call/result)
+ * Starts the A2A task, then answers with the session's event log (replay + live
+ * tail). The A2A executor relays every chat event into that log, so the browser
+ * reads one ordered, numbered stream it can resume after a disconnect. This route
+ * only adds workflow progress snapshots and the cancel/error terminal events.
  */
 
 import consola from "consola";
 import { readAgentsConfig } from "@@/lib/agents-config";
 import { readPortsManifest } from "@/a2a/lib/ports-manifest";
-import { makeProgressSender, buildStreamSender } from "@/lib/chat-sse";
-import { createSseResponse } from "@/lib/sse-response";
+import { makeProgressSender, type ChatSseEvent } from "@/lib/chat-sse";
 import {
   startAgentStream,
   streamCollect,
@@ -21,9 +18,16 @@ import {
   createAgentClient,
 } from "@/lib/a2a-client";
 import { CancelTaskRequest } from "@a2a-js/sdk";
-import { SseQueryDispatcher } from "@/lib/query-dispatcher";
-import { subscribeSession } from "@/lib/session-events";
-import { deleteSession, setSessionStatus, getSessionWorkspacePath } from "@/lib/db";
+import { publishSessionEvent } from "@/lib/session-events";
+import { sessionEventStream, SSE_HEADERS } from "@/lib/session-stream";
+import {
+  deleteSession,
+  getSessionStatus,
+  getSessionWorkspacePath,
+  lastSessionEventId,
+  setSessionStatus,
+  upsertSession,
+} from "@/lib/db";
 import { restoreAgentWorkspace } from "@/a2a/lib/workspace";
 import { z } from "zod";
 
@@ -36,6 +40,48 @@ const chatRequestSchema = z.object({
 export const maxDuration = 86400;
 
 const activeControllers = new Map<string, AbortController>();
+
+function errorResponse(content: string): Response {
+  const events: ChatSseEvent[] = [{ type: "error", content }, { type: "done" }];
+  return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
+    headers: SSE_HEADERS,
+  });
+}
+
+type AgentStream = NonNullable<Awaited<ReturnType<typeof startAgentStream>>>["stream"];
+
+async function followAgentStream(
+  contextId: string,
+  stream: AgentStream,
+  controller: AbortController,
+): Promise<void> {
+  const publish = (event: ChatSseEvent) => publishSessionEvent(contextId, event);
+  const onSnapshot = makeProgressSender(publish);
+  try {
+    for await (const event of streamCollect(stream)) {
+      if (event.kind === "snapshot") onSnapshot(event.result);
+    }
+    if (controller.signal.aborted) {
+      setSessionStatus(contextId, "cancelled");
+      publish({ type: "cancelled" });
+    } else {
+      setSessionStatus(contextId, "done");
+    }
+  } catch (err) {
+    if (controller.signal.aborted) {
+      setSessionStatus(contextId, "cancelled");
+      publish({ type: "cancelled" });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    consola.error("Error in agent chat stream:", msg);
+    setSessionStatus(contextId, "done");
+    publish({ type: "error", content: msg });
+    publish({ type: "done" });
+  } finally {
+    activeControllers.delete(contextId);
+  }
+}
 
 export async function POST(request: Request, { params }: { params: Promise<{ name: string }> }) {
   const { name } = await params;
@@ -63,107 +109,55 @@ export async function POST(request: Request, { params }: { params: Promise<{ nam
 
   const { message, sessionId, senderAgentId } = chatRequestSchema.parse(await request.json());
 
+  // Read the turn's starting point before the task exists, so no relayed event can slip past it.
+  const after = sessionId ? lastSessionEventId(sessionId) : 0;
+
+  // The A2A task outlives the browser connection; only DELETE { method: "stop" } cancels it.
   const subprocessController = new AbortController();
-  return createSseResponse(
-    request,
-    subprocessController,
-    async (controller, _connectionController) => {
-      // Subprocess lifetime is decoupled from the browser connection — same pattern as the
-      // Dove route. Client disconnect (new session, page switch) only closes the SSE stream;
-      // the A2A task keeps running and buffers events for reconnect.
-      // Explicit cancellation goes through DELETE with { method: "stop" }.
+  let handle: Awaited<ReturnType<typeof startAgentStream>> = null;
+  try {
+    handle = await startAgentStream(
+      portValue,
+      message,
+      subprocessController.signal,
+      sessionId ?? undefined,
+      undefined,
+      { directUserChat: true },
+    );
+  } catch (err) {
+    consola.error("Failed to start agent chat:", err);
+  }
+  if (!handle) return errorResponse("Failed to start agent task");
 
-      // Dual-publish: send every event to the browser SSE stream AND to the in-memory
-      // session event bus so /api/chat/stream/[sessionId] can serve reconnecting clients.
-      const send = buildStreamSender("high", controller);
-      const dispatcher = new SseQueryDispatcher(send);
-      const onSnapshot = makeProgressSender(dispatcher.publish);
-      const onArtifact = (artifactName: string, text: string) =>
-        dispatcher.onArtifact(artifactName, text);
+  const { stream, contextId } = handle;
+  activeControllers.set(contextId, subprocessController);
+  upsertSession({
+    id: contextId,
+    agentId: name,
+    startedAt: new Date().toISOString(),
+    label: message.slice(0, 60) || "Session",
+    messages: [
+      { id: crypto.randomUUID(), role: "user", segments: [{ type: "text", content: message }] },
+    ],
+    progress: [],
+    status: "running",
+    senderAgentId,
+  });
 
-      let handle: Awaited<ReturnType<typeof startAgentStream>> = null;
-      try {
-        handle = await startAgentStream(
-          portValue,
-          message,
-          subprocessController.signal,
-          sessionId ?? undefined,
-          undefined,
-          { directUserChat: true },
-        );
-        if (!handle) {
-          send({ type: "error", content: "Failed to start agent task" });
-          send({ type: "done" });
-          return;
-        }
-        const { stream, contextId: resolvedContextId } = handle;
+  let following = true;
+  void followAgentStream(contextId, stream, subprocessController).finally(() => {
+    following = false;
+  });
 
-        activeControllers.set(resolvedContextId, subprocessController);
-        dispatcher.onSession(resolvedContextId);
-
-        // Forward permission events from the session bus to the live browser SSE connection.
-        // These arrive via POST /api/internal/subagent-permission from the A2A process.
-        subscribeSession(
-          resolvedContextId,
-          (event) => {
-            if (event.type === "permission") {
-              try {
-                send(event);
-              } catch {
-                /* stream already closed */
-              }
-            }
-          },
-          subprocessController.signal,
-        );
-
-        dispatcher.enableIncrementalSave({
-          sessionId: resolvedContextId,
-          agentId: name,
-          label: message.slice(0, 60) || "Session",
-          userMsgId: crypto.randomUUID(),
-          userText: message,
-          senderAgentId,
-        });
-
-        for await (const event of streamCollect(stream)) {
-          if (event.kind === "snapshot") onSnapshot(event.result);
-          else if (event.kind === "chunk") onArtifact(event.name, event.text);
-        }
-
-        if (subprocessController.signal.aborted) {
-          setSessionStatus(resolvedContextId, "cancelled");
-          dispatcher.publish({ type: "cancelled" });
-        } else {
-          setSessionStatus(resolvedContextId, "done");
-          const finalContent = dispatcher.buildFinalContent();
-          dispatcher.publish(
-            finalContent ? { type: "done", content: finalContent } : { type: "done" },
-          );
-        }
-      } catch (err) {
-        if (subprocessController.signal.aborted) {
-          if (handle) setSessionStatus(handle.contextId, "cancelled");
-          try {
-            dispatcher.publish({ type: "cancelled" });
-          } catch {
-            /* stream closed */
-          }
-          return;
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        consola.error("Error in agent chat stream:", msg);
-        if (handle) setSessionStatus(handle.contextId, "done");
-        try {
-          dispatcher.publish({ type: "error", content: msg });
-          dispatcher.publish({ type: "done" });
-        } catch {
-          /* stream already closed */
-        }
-      } finally {
-        if (handle) activeControllers.delete(handle.contextId);
-      }
-    },
+  return new Response(
+    sessionEventStream({
+      sessionId: contextId,
+      after,
+      signal: request.signal,
+      isLive: () => following || getSessionStatus(contextId) === "running",
+      initialEvents: [{ type: "session", sessionId: contextId }],
+    }),
+    { headers: SSE_HEADERS },
   );
 }
 

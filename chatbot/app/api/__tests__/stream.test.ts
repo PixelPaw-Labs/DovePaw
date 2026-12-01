@@ -1,297 +1,170 @@
-/**
- * Tests for GET /api/chat/stream/[sessionId]
- *
- * Covers the three reconnect modes:
- *   Mode 1 — live buffer exists: replay buffered events after ?after=seq
- *   Mode 2 — buffer gone, status "running": replay DB messages as prefix
- *   Mode 3 — buffer gone, session complete: synthesize from DB and close
- */
-
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ChatSseEvent } from "@/lib/chat-sse";
-
-// ─── Mocks ────────────────────────────────────────────────────────────────────
-
-vi.mock("@/lib/session-events", () => ({
-  getSessionBuffer: vi.fn(),
-  subscribeSession: vi.fn(),
-}));
 
 vi.mock("@/lib/db", () => ({
   getSessionStatus: vi.fn(),
-  getSessionDetail: vi.fn(),
-  setSessionStatus: vi.fn(),
-  readSessionEventsAfter: vi.fn(() => []),
+  readSessionEventsAfter: vi.fn(),
+  SESSION_EVENT_PAGE_SIZE: 3,
 }));
+vi.mock("@/lib/session-events", () => ({ subscribeSession: vi.fn() }));
+vi.mock("@/lib/pending-permissions", () => ({ hasPendingPermission: vi.fn(() => false) }));
 
-vi.mock("@/lib/pending-permissions", () => ({
-  hasPendingPermission: vi.fn(() => false),
-}));
-
-vi.mock("@/lib/session-runner", () => ({
-  sessionRunner: { isRunning: vi.fn(() => true) },
-}));
-
-import { getSessionBuffer, subscribeSession } from "@/lib/session-events";
-import {
-  getSessionStatus,
-  getSessionDetail,
-  setSessionStatus,
-  readSessionEventsAfter,
-} from "@/lib/db";
-import { sessionRunner } from "@/lib/session-runner";
 import { GET } from "../chat/stream/[sessionId]/route";
+import { getSessionStatus, readSessionEventsAfter } from "@/lib/db";
+import { subscribeSession } from "@/lib/session-events";
+import { hasPendingPermission } from "@/lib/pending-permissions";
+import { KEEPALIVE_MS } from "@/lib/session-stream";
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+type Row = { seq: number; event: ChatSseEvent };
 
-function makeParams(sessionId: string) {
-  return { params: Promise.resolve({ sessionId }) };
+let log: Row[];
+let live: ((event: ChatSseEvent) => void) | null;
+
+function publishLive(seq: number, event: ChatSseEvent) {
+  live?.(Object.assign({}, event, { seq }));
 }
 
-/**
- * Collect all SSE events from a live (non-closing) Response stream.
- *
- * `start(controller)` in makeLiveResponse runs synchronously when the Response
- * is constructed (inside GET), so by the time GET resolves all buffered events
- * are already enqueued AND the abort listener is attached. Scheduling the abort
- * on the next macrotask (setTimeout 0) ensures:
- *   1. We read all synchronously-buffered events first.
- *   2. controller.close() fires, signalling EOF to the reader.
- */
-async function collectLiveSseEvents(
-  response: Response,
-  ac: AbortController,
-): Promise<ChatSseEvent[]> {
-  if (!response.body) return [];
-  setTimeout(() => ac.abort(), 0);
-  return drainSse(response);
+function request(query = "", headers: Record<string, string> = {}): Request {
+  return new Request(`http://localhost/api/chat/stream/sess-1${query}`, { headers });
 }
 
-/** Collect SSE events from a response that closes by itself (Mode 3). */
-async function collectSseEvents(response: Response): Promise<ChatSseEvent[]> {
-  if (!response.body) return [];
-  return drainSse(response);
+function call(req: Request) {
+  return GET(req, { params: Promise.resolve({ sessionId: "sess-1" }) });
 }
 
-async function drainSse(response: Response): Promise<ChatSseEvent[]> {
-  const reader = response.body!.getReader();
+/** Read SSE blocks until the stream closes or `count` blocks arrive. */
+async function readBlocks(res: Response, count = Infinity): Promise<string[]> {
+  const reader = res.body!.getReader();
   const decoder = new TextDecoder();
-  let text = "";
-  while (true) {
+  let buffer = "";
+  const blocks: string[] = [];
+  while (blocks.length < count) {
     const { done, value } = await reader.read();
     if (done) break;
-    text += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() ?? "";
+    blocks.push(...parts);
   }
-  return text
-    .split("\n\n")
-    .filter((chunk) => chunk.startsWith("data: "))
-    .map((chunk) => JSON.parse(chunk.slice("data: ".length)) as ChatSseEvent);
+  if (blocks.length >= count) await reader.cancel();
+  return blocks.slice(0, count === Infinity ? undefined : count);
 }
 
-/**
- * Mock subscribeSession to return a fixed snapshot and attach a no-op abort
- * listener so the signal listener is registered before our abort fires.
- */
-function stubSubscribe(snapshot: ChatSseEvent[] = []): void {
-  vi.mocked(subscribeSession).mockImplementation((_id, _cb, signal) => {
-    signal.addEventListener("abort", () => {}, { once: true });
-    return snapshot;
-  });
+function payload(block: string): Record<string, unknown> {
+  const data = block.split("\n").find((l) => l.startsWith("data: "))!;
+  return JSON.parse(data.slice(6)) as Record<string, unknown>;
 }
-
-function seqEvent<T extends ChatSseEvent>(event: T, seq: number): T {
-  return Object.assign({}, event, { seq });
-}
-
-// ─── Tests ────────────────────────────────────────────────────────────────────
 
 beforeEach(() => {
   vi.clearAllMocks();
-});
-
-// ── Mode 1: live buffer ───────────────────────────────────────────────────────
-
-describe("Mode 1 — live buffer exists", () => {
-  it("replays buffered events with seq > after=0", async () => {
-    const buffered: ChatSseEvent[] = [
-      seqEvent({ type: "session", sessionId: "sess-1" }, 1),
-      seqEvent({ type: "text", content: "hello" }, 2),
-      seqEvent({ type: "done" }, 3),
-    ];
-    vi.mocked(getSessionBuffer).mockReturnValue(buffered);
-    stubSubscribe(buffered);
-
-    const ac = new AbortController();
-    const req = new Request("http://localhost/api/chat/stream/sess-1?after=0", {
-      signal: ac.signal,
-    });
-    const res = await GET(req, makeParams("sess-1"));
-    const events = await collectLiveSseEvents(res, ac);
-
-    expect(events).toContainEqual(
-      expect.objectContaining({ type: "session", sessionId: "sess-1" }),
-    );
-    expect(events).toContainEqual(expect.objectContaining({ type: "text", content: "hello" }));
-    // getSessionStatus should NOT be called (short-circuit in Mode 1)
-    expect(getSessionStatus).not.toHaveBeenCalled();
-  });
-
-  it("filters out buffered events with seq <= after", async () => {
-    const buffered: ChatSseEvent[] = [
-      seqEvent({ type: "text", content: "old" }, 1),
-      seqEvent({ type: "text", content: "new" }, 2),
-    ];
-    vi.mocked(getSessionBuffer).mockReturnValue(buffered);
-    stubSubscribe(buffered);
-
-    const ac = new AbortController();
-    const req = new Request("http://localhost/api/chat/stream/sess-1?after=1", {
-      signal: ac.signal,
-    });
-    const res = await GET(req, makeParams("sess-1"));
-    const events = await collectLiveSseEvents(res, ac);
-
-    expect(events).not.toContainEqual(expect.objectContaining({ type: "text", content: "old" }));
-    expect(events).toContainEqual(expect.objectContaining({ type: "text", content: "new" }));
+  log = [];
+  live = null;
+  vi.mocked(readSessionEventsAfter).mockImplementation((_id, after) =>
+    log.filter((r) => r.seq > after).slice(0, 3),
+  );
+  vi.mocked(subscribeSession).mockImplementation((_id, onEvent, signal) => {
+    live = onEvent;
+    signal.addEventListener("abort", () => (live = null), { once: true });
   });
 });
 
-// ── Mode 2: buffer gone, status "running" ────────────────────────────────────
-
-describe("Mode 2 — buffer gone, session running", () => {
-  beforeEach(() => {
-    vi.mocked(getSessionBuffer).mockReturnValue(null);
-    vi.mocked(getSessionStatus).mockReturnValue("running");
-    vi.mocked(sessionRunner.isRunning).mockReturnValue(true);
-    vi.mocked(readSessionEventsAfter).mockReturnValue([]);
-  });
-
-  it("replays the durable event log past ?after as prefix events", async () => {
-    vi.mocked(readSessionEventsAfter).mockReturnValue([
-      { seq: 1, event: { type: "session", sessionId: "sess-2" } },
-      { seq: 2, event: { type: "text", content: "saved" } },
-    ]);
-    stubSubscribe([]);
-
-    const ac = new AbortController();
-    const req = new Request("http://localhost/api/chat/stream/sess-2?after=0", {
-      signal: ac.signal,
-    });
-    const res = await GET(req, makeParams("sess-2"));
-    const events = await collectLiveSseEvents(res, ac);
-
-    expect(readSessionEventsAfter).toHaveBeenCalledWith("sess-2", 0);
-    expect(events).toContainEqual({ type: "session", sessionId: "sess-2" });
-    expect(events).toContainEqual({ type: "text", content: "saved" });
-    // No "done" — stream stays open for live subprocess events
-    expect(events).not.toContainEqual(expect.objectContaining({ type: "done" }));
-  });
-
-  it("uses ?after as the durable-log cursor so already-replayed events are skipped", async () => {
-    vi.mocked(readSessionEventsAfter).mockReturnValue([]);
-    stubSubscribe([]);
-
-    const ac = new AbortController();
-    const req = new Request("http://localhost/api/chat/stream/sess-2?after=42", {
-      signal: ac.signal,
-    });
-    await GET(req, makeParams("sess-2"));
-
-    expect(readSessionEventsAfter).toHaveBeenCalledWith("sess-2", 42);
-  });
-
-  it("sends nothing when the durable log is empty and no live events arrive", async () => {
-    vi.mocked(readSessionEventsAfter).mockReturnValue([]);
-    stubSubscribe([]);
-
-    const ac = new AbortController();
-    const req = new Request("http://localhost/api/chat/stream/sess-2?after=0", {
-      signal: ac.signal,
-    });
-    const res = await GET(req, makeParams("sess-2"));
-    const events = await collectLiveSseEvents(res, ac);
-
-    expect(events).toHaveLength(0);
-  });
-
-  it("delivers live buffer snapshot events after durable prefix events", async () => {
-    vi.mocked(readSessionEventsAfter).mockReturnValue([
-      { seq: 1, event: { type: "text", content: "saved" } },
-    ]);
-    stubSubscribe([seqEvent({ type: "text", content: "live" }, 2)]);
-
-    const ac = new AbortController();
-    const req = new Request("http://localhost/api/chat/stream/sess-2?after=0", {
-      signal: ac.signal,
-    });
-    const res = await GET(req, makeParams("sess-2"));
-    const events = await collectLiveSseEvents(res, ac);
-
-    const contents = events
-      .filter((e) => e.type === "text")
-      .map((e) => (e as { type: "text"; content: string }).content);
-    expect(contents).toContain("saved");
-    expect(contents).toContain("live");
-  });
-
-  it("falls through to Mode 3 without changing status when subprocess is not registered", async () => {
-    vi.mocked(sessionRunner.isRunning).mockReturnValue(false);
-    vi.mocked(getSessionDetail).mockReturnValue({
-      id: "sess-2",
-      agentId: "dove",
-      startedAt: "2026-01-01T00:00:00Z",
-      label: "Test",
-      status: "running",
-      messages: [{ id: "a1", role: "assistant", segments: [{ type: "text", content: "partial" }] }],
-      progress: [],
-    });
-
-    const req = new Request("http://localhost/api/chat/stream/sess-2?after=0");
-    const res = await GET(req, makeParams("sess-2"));
-    const events = await collectSseEvents(res);
-
-    // Should synthesize and close (Mode 3 path), not subscribe, not touch status
-    expect(subscribeSession).not.toHaveBeenCalled();
-    expect(setSessionStatus).not.toHaveBeenCalled();
-    expect(events).toContainEqual(expect.objectContaining({ type: "done" }));
-  });
+afterEach(() => {
+  vi.useRealTimers();
 });
 
-// ── Mode 3: buffer gone, session complete ─────────────────────────────────────
-
-describe("Mode 3 — buffer gone, session complete", () => {
-  beforeEach(() => {
-    vi.mocked(getSessionBuffer).mockReturnValue(null);
-    vi.mocked(getSessionStatus).mockReturnValue("done");
-  });
-
-  it("synthesizes session + done with content from DB and closes immediately", async () => {
-    vi.mocked(getSessionDetail).mockReturnValue({
-      id: "sess-3",
-      agentId: "dove",
-      startedAt: "2026-01-01T00:00:00Z",
-      label: "Test",
-      status: "done",
-      messages: [
-        { id: "a1", role: "assistant", segments: [{ type: "text", content: "final answer" }] },
-      ],
-      progress: [],
-    });
-
-    const req = new Request("http://localhost/api/chat/stream/sess-3?after=0");
-    const res = await GET(req, makeParams("sess-3"));
-    const events = await collectSseEvents(res);
-
-    expect(events).toContainEqual({ type: "session", sessionId: "sess-3" });
-    expect(events).toContainEqual({ type: "done", content: "final answer" });
-    expect(subscribeSession).not.toHaveBeenCalled();
-  });
-
-  it("returns 404 when session not found in DB", async () => {
-    vi.mocked(getSessionDetail).mockReturnValue(null);
-
-    const req = new Request("http://localhost/api/chat/stream/missing?after=0");
-    const res = await GET(req, makeParams("missing"));
+describe("GET /api/chat/stream/[sessionId]", () => {
+  it("returns 404 for an unknown session", async () => {
+    vi.mocked(getSessionStatus).mockReturnValue(null);
+    const res = await call(request());
     expect(res.status).toBe(404);
+  });
+
+  it("replays events after ?after with their ids, then closes a finished session", async () => {
+    vi.mocked(getSessionStatus).mockReturnValue("done");
+    log = [
+      { seq: 1, event: { type: "text", content: "old" } },
+      { seq: 2, event: { type: "text", content: "a" } },
+      { seq: 3, event: { type: "text", content: "b" } },
+    ];
+    const blocks = await readBlocks(await call(request("?after=1")));
+    expect(blocks).toEqual([
+      `id: 2\ndata: ${JSON.stringify({ type: "text", content: "a", seq: 2 })}`,
+      `id: 3\ndata: ${JSON.stringify({ type: "text", content: "b", seq: 3 })}`,
+    ]);
+  });
+
+  it("takes the cursor from the Last-Event-ID header", async () => {
+    vi.mocked(getSessionStatus).mockReturnValue("done");
+    log = [
+      { seq: 4, event: { type: "text", content: "seen" } },
+      { seq: 5, event: { type: "text", content: "new" } },
+    ];
+    const blocks = await readBlocks(await call(request("", { "Last-Event-ID": "4" })));
+    expect(blocks.map(payload)).toEqual([{ type: "text", content: "new", seq: 5 }]);
+  });
+
+  it("pages through a log longer than one page", async () => {
+    vi.mocked(getSessionStatus).mockReturnValue("done");
+    log = Array.from({ length: 7 }, (_, i) => ({
+      seq: i + 1,
+      event: { type: "text" as const, content: String(i + 1) },
+    }));
+    const blocks = await readBlocks(await call(request()));
+    expect(blocks.map((b) => payload(b).seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  it("stops at a replayed done event", async () => {
+    vi.mocked(getSessionStatus).mockReturnValue("running");
+    log = [
+      { seq: 1, event: { type: "text", content: "a" } },
+      { seq: 2, event: { type: "done" } },
+    ];
+    const blocks = await readBlocks(await call(request()));
+    expect(blocks.map((b) => payload(b).type)).toEqual(["text", "done"]);
+    expect(live).toBeNull();
+  });
+
+  it("tails a running session live, skipping anything already sent, until done", async () => {
+    vi.mocked(getSessionStatus).mockReturnValue("running");
+    log = [{ seq: 1, event: { type: "text", content: "replayed" } }];
+    const res = await call(request());
+    const reading = readBlocks(res);
+
+    publishLive(1, { type: "text", content: "replayed" });
+    publishLive(2, { type: "text", content: "live" });
+    publishLive(3, { type: "done", content: "final" });
+    publishLive(4, { type: "text", content: "after close" });
+
+    expect((await reading).map((b) => payload(b).content)).toEqual(["replayed", "live", "final"]);
+  });
+
+  it("drops replayed permission prompts that are no longer pending, but sends live ones", async () => {
+    vi.mocked(getSessionStatus).mockReturnValue("running");
+    log = [
+      {
+        seq: 1,
+        event: { type: "permission", requestId: "stale", toolName: "Bash", toolInput: {} },
+      },
+    ];
+    const res = await call(request());
+    const reading = readBlocks(res, 1);
+    publishLive(2, { type: "permission", requestId: "fresh", toolName: "Bash", toolInput: {} });
+
+    expect((await reading).map((b) => payload(b).requestId)).toEqual(["fresh"]);
+    expect(hasPendingPermission).toHaveBeenCalledWith("stale");
+  });
+
+  it("closes on keepalive once the session stops running without a done event", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getSessionStatus).mockReturnValue("running");
+    const res = await call(request());
+    const reading = readBlocks(res);
+
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
+    vi.mocked(getSessionStatus).mockReturnValue("cancelled");
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
+
+    expect(await reading).toEqual([": keepalive"]);
+    expect(live).toBeNull();
   });
 });

@@ -7,7 +7,7 @@ import {
 } from "./paths.js";
 
 const HOME = process.env.HOME!;
-const DOVEPAW = join(HOME, ".dovepaw");
+const DOVEPAW = process.env.DOVEPAW_DATA_DIR ?? join(HOME, ".dovepaw");
 
 describe("agentPersistentLogDir", () => {
   it("returns the correct log directory path", () => {

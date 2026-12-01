@@ -45,12 +45,14 @@ export interface QueryResponseDispatcher {
   onArtifact(name: string, text: string): void;
   /** Called for SDK task_progress events — live progress from Agent subagent tasks. */
   onTaskProgress(toolUseId: string, description: string, lastTool: string): void;
+  /** Called for SDK prompt_suggestion events — the predicted next user prompt. */
+  onPromptSuggestion(suggestion: string): void;
 }
 
 export { ARTIFACT, TRANSIENT_ARTIFACT_NAMES } from "@/lib/artifact-names";
 import { ARTIFACT } from "@/lib/artifact-names";
 import { upsertSession } from "@/lib/db";
-import { getSessionCurrentSeq, publishSessionEvent } from "@/lib/session-events";
+import { publishSessionEvent } from "@/lib/session-events";
 import { relaySessionEvent } from "@/lib/relay-to-chatbot";
 
 // ─── MessageAccumulator ───────────────────────────────────────────────────────
@@ -209,7 +211,6 @@ export class MessageAccumulator {
   private saveSnapshot(): void {
     if (!this._saveConfig) return;
     const { sessionId, agentId, label, userMsgId, userText, senderAgentId } = this._saveConfig;
-    const resumeSeq = getSessionCurrentSeq(sessionId);
     upsertSession({
       id: sessionId,
       agentId,
@@ -220,7 +221,6 @@ export class MessageAccumulator {
         this.buildMessage(),
       ],
       progress: this._progress,
-      resumeSeq,
       status: "running",
       senderAgentId,
     });
@@ -270,23 +270,20 @@ export class SseQueryDispatcher implements QueryResponseDispatcher {
   }
 
   /**
-   * Dual-publish: forward every event to the browser SSE stream AND to the
-   * per-session event bus so background reconnect endpoints can replay them.
-   * rawSend may throw if the SSE stream was cancelled (client disconnected) while
-   * the subprocess is still running — swallow that error so publishSessionEvent
-   * still runs and the event bus stays up to date.
+   * Log the event (which stamps its `seq`), then forward it to the browser so the
+   * client can resume from the last `seq` it saw. rawSend throws once the client
+   * disconnects; the run carries on and keeps logging.
    */
   readonly publish = (event: ChatSseEvent): void => {
-    try {
-      // Spread so publishSessionEvent's seq stamp doesn't appear in the primary stream
-      this.rawSend({ ...event });
-    } catch {
-      // SSE stream closed — subprocess continues as background session
-    }
     if (this.sessionId) {
       publishSessionEvent(this.sessionId, event);
     } else {
       this.preSessionBuffer.push(event);
+    }
+    try {
+      this.rawSend({ ...event });
+    } catch {
+      // SSE stream closed — subprocess continues as background session
     }
   };
 
@@ -355,6 +352,9 @@ export class SseQueryDispatcher implements QueryResponseDispatcher {
   onTaskProgress(toolUseId: string, description: string, lastTool: string): void {
     const entry = this.accumulator.onTaskProgress(toolUseId, description, lastTool);
     if (entry) this.publish({ type: "progress", result: { output: "", progress: [entry] } });
+  }
+  onPromptSuggestion(suggestion: string): void {
+    this.publish({ type: "prompt_suggestion", suggestion });
   }
 }
 
@@ -510,5 +510,8 @@ export class A2AQueryDispatcher implements QueryResponseDispatcher {
       this.publisher.publishStatusToUI(entry.message, entry.artifacts);
       this.emit({ type: "progress", result: { output: "", progress: [entry] } });
     }
+  }
+  onPromptSuggestion(suggestion: string): void {
+    if (!this.groupRelay) this.emit({ type: "prompt_suggestion", suggestion });
   }
 }

@@ -14,6 +14,7 @@ import {
   copyNativePackages,
   deployAgentSdk,
   linkAgents,
+  linkPluginSharedPackages,
   linkAgentSdkToAgentLocal,
   linkAgentSdkToPlugin,
   linkLocalAgentSkills,
@@ -49,6 +50,7 @@ if (uninstall) {
 // ─── Common setup (always runs) ───────────────────────────────────────────────
 
 await linkAgents();
+await linkPluginSharedPackages();
 await deployAgentSdk();
 await linkAgentSdkToAgentLocal();
 const plugins = await listPlugins();

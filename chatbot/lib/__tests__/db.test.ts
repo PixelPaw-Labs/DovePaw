@@ -26,6 +26,8 @@ const {
   setSessionStatus,
   insertSessionEvent,
   readSessionEventsAfter,
+  lastSessionEventId,
+  SESSION_EVENT_PAGE_SIZE,
   closeStaleSessions,
   getRunningSessions,
   closeDb,
@@ -266,74 +268,118 @@ describe("db", () => {
     });
   });
 
-  describe("resumeSeq", () => {
-    it("stores and retrieves a non-zero resumeSeq", () => {
-      upsertSession({ ...base, resumeSeq: 42 });
-      expect(getSessionDetail("ctx-1")!.resumeSeq).toBe(42);
-    });
-
-    it("defaults to 0 when resumeSeq is not provided", () => {
-      upsertSession(base);
-      expect(getSessionDetail("ctx-1")!.resumeSeq).toBe(0);
-    });
-
-    it("does not overwrite existing non-zero resumeSeq when upserted with 0", () => {
-      upsertSession({ ...base, resumeSeq: 7 });
-      upsertSession({ ...base, messages: [], resumeSeq: 0 });
-      expect(getSessionDetail("ctx-1")!.resumeSeq).toBe(7);
-    });
-
-    it("overwrites resumeSeq with a larger non-zero value", () => {
-      upsertSession({ ...base, resumeSeq: 7 });
-      upsertSession({ ...base, messages: [], resumeSeq: 15 });
-      expect(getSessionDetail("ctx-1")!.resumeSeq).toBe(15);
-    });
-  });
-
   describe("session_events", () => {
-    it("insertSessionEvent persists a row and readSessionEventsAfter returns it", () => {
-      insertSessionEvent("ctx-1", 1, { type: "text", content: "hello" });
+    it("insertSessionEvent returns the new row id and readSessionEventsAfter returns it", () => {
+      const id = insertSessionEvent("ctx-1", { type: "text", content: "hello" });
       expect(readSessionEventsAfter("ctx-1", 0)).toEqual([
-        { seq: 1, event: { type: "text", content: "hello" } },
+        { seq: id, event: { type: "text", content: "hello" } },
       ]);
     });
 
-    it("readSessionEventsAfter filters by seq cursor", () => {
-      insertSessionEvent("ctx-1", 1, { type: "text", content: "a" });
-      insertSessionEvent("ctx-1", 2, { type: "text", content: "b" });
-      insertSessionEvent("ctx-1", 3, { type: "text", content: "c" });
-      const after1 = readSessionEventsAfter("ctx-1", 1);
-      expect(after1.map((r) => r.seq)).toEqual([2, 3]);
+    it("ids keep increasing across sessions and never repeat", () => {
+      const a = insertSessionEvent("ctx-1", { type: "text", content: "a" });
+      const b = insertSessionEvent("ctx-2", { type: "text", content: "b" });
+      const c = insertSessionEvent("ctx-1", { type: "text", content: "c" });
+      expect(b).toBeGreaterThan(a);
+      expect(c).toBeGreaterThan(b);
+    });
+
+    it("ids keep increasing after a session's rows are deleted", async () => {
+      const before = insertSessionEvent("ctx-1", { type: "text", content: "a" });
+      upsertSession(base);
+      await deleteSession("ctx-1");
+      const after = insertSessionEvent("ctx-1", { type: "text", content: "b" });
+      expect(after).toBeGreaterThan(before);
+    });
+
+    it("readSessionEventsAfter filters by cursor and orders by id", () => {
+      const a = insertSessionEvent("ctx-1", { type: "text", content: "a" });
+      const b = insertSessionEvent("ctx-1", { type: "text", content: "b" });
+      const c = insertSessionEvent("ctx-1", { type: "text", content: "c" });
+      expect(readSessionEventsAfter("ctx-1", a).map((r) => r.seq)).toEqual([b, c]);
     });
 
     it("readSessionEventsAfter isolates by session", () => {
-      insertSessionEvent("ctx-1", 1, { type: "text", content: "a" });
-      insertSessionEvent("ctx-2", 1, { type: "text", content: "z" });
-      expect(readSessionEventsAfter("ctx-1", 0)).toHaveLength(1);
+      insertSessionEvent("ctx-1", { type: "text", content: "a" });
+      insertSessionEvent("ctx-2", { type: "text", content: "z" });
+      expect(readSessionEventsAfter("ctx-1", 0).map((r) => r.event)).toEqual([
+        { type: "text", content: "a" },
+      ]);
+    });
+
+    it("readSessionEventsAfter returns at most one page", () => {
+      for (let i = 0; i < SESSION_EVENT_PAGE_SIZE + 5; i++) {
+        insertSessionEvent("ctx-1", { type: "text", content: String(i) });
+      }
+      const first = readSessionEventsAfter("ctx-1", 0);
+      expect(first).toHaveLength(SESSION_EVENT_PAGE_SIZE);
+      expect(readSessionEventsAfter("ctx-1", first.at(-1)!.seq)).toHaveLength(5);
+    });
+
+    it("lastSessionEventId returns the latest id, or 0 with no events", () => {
+      expect(lastSessionEventId("ctx-1")).toBe(0);
+      insertSessionEvent("ctx-1", { type: "text", content: "a" });
+      const last = insertSessionEvent("ctx-1", { type: "text", content: "b" });
+      expect(lastSessionEventId("ctx-1")).toBe(last);
+    });
+
+    it("deleteSession removes the session's events", async () => {
+      upsertSession(base);
+      insertSessionEvent("ctx-1", { type: "text", content: "a" });
+      insertSessionEvent("ctx-2", { type: "text", content: "keep" });
+      await deleteSession("ctx-1");
+      expect(readSessionEventsAfter("ctx-1", 0)).toHaveLength(0);
       expect(readSessionEventsAfter("ctx-2", 0)).toHaveLength(1);
-      expect(readSessionEventsAfter("ctx-1", 0)[0]?.event).toEqual({
-        type: "text",
-        content: "a",
-      });
     });
 
-    it("returns rows ordered by seq ascending", () => {
-      insertSessionEvent("ctx-1", 3, { type: "text", content: "c" });
-      insertSessionEvent("ctx-1", 1, { type: "text", content: "a" });
-      insertSessionEvent("ctx-1", 2, { type: "text", content: "b" });
-      expect(readSessionEventsAfter("ctx-1", 0).map((r) => r.seq)).toEqual([1, 2, 3]);
+    it("deleteAllSessions removes every event", () => {
+      insertSessionEvent("ctx-1", { type: "text", content: "a" });
+      insertSessionEvent("ctx-2", { type: "text", content: "b" });
+      deleteAllSessions();
+      expect(readSessionEventsAfter("ctx-1", 0)).toHaveLength(0);
+      expect(readSessionEventsAfter("ctx-2", 0)).toHaveLength(0);
+    });
+  });
+
+  describe("turnStartSeq", () => {
+    it("is 0 for a session with no finished turn", () => {
+      upsertSession({ ...base, status: "running" });
+      insertSessionEvent("ctx-1", { type: "text", content: "streaming" });
+      expect(getSessionDetail("ctx-1")!.turnStartSeq).toBe(0);
     });
 
-    it("ignores duplicate (sessionId, seq) inserts without throwing", () => {
-      insertSessionEvent("ctx-1", 1, { type: "text", content: "a" });
-      expect(() =>
-        insertSessionEvent("ctx-1", 1, { type: "text", content: "duplicate" }),
-      ).not.toThrow();
-      // First write wins — duplicates are ignored, not overwritten.
-      expect(readSessionEventsAfter("ctx-1", 0)[0]?.event).toEqual({
-        type: "text",
-        content: "a",
-      });
+    it("points at the last done or cancelled event so replay starts at the running turn", () => {
+      upsertSession({ ...base, status: "running" });
+      insertSessionEvent("ctx-1", { type: "text", content: "turn 1" });
+      insertSessionEvent("ctx-1", { type: "done" });
+      insertSessionEvent("ctx-1", { type: "text", content: "turn 2" });
+      const cancelled = insertSessionEvent("ctx-1", { type: "cancelled" });
+      insertSessionEvent("ctx-1", { type: "text", content: "turn 3" });
+      expect(getSessionDetail("ctx-1")!.turnStartSeq).toBe(cancelled);
+    });
+  });
+
+  describe("session_events migration", () => {
+    it("moves rows from the old (session_id, seq) table into the id-keyed log in order", async () => {
+      closeDb();
+      const Database = (await import("better-sqlite3")).default;
+      const legacy = new Database(join(TMP_DIR, "dovepaw.db"));
+      legacy.exec(`
+        CREATE TABLE session_events (
+          session_id TEXT NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL,
+          created_at TEXT NOT NULL, PRIMARY KEY (session_id, seq)
+        );
+        INSERT INTO session_events VALUES ('ctx-1', 2, '{"type":"text","content":"b"}', 't');
+        INSERT INTO session_events VALUES ('ctx-1', 1, '{"type":"text","content":"a"}', 't');
+      `);
+      legacy.close();
+
+      const rows = readSessionEventsAfter("ctx-1", 0);
+      expect(rows.map((r) => r.event)).toEqual([
+        { type: "text", content: "a" },
+        { type: "text", content: "b" },
+      ]);
+      expect(insertSessionEvent("ctx-1", { type: "done" })).toBeGreaterThan(rows[1]!.seq);
     });
   });
 });

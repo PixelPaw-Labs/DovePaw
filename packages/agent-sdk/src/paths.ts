@@ -4,7 +4,7 @@ import { join } from "node:path";
 const HOME = process.env.HOME!;
 
 export const PROJECTS_DIR = join(HOME, ".claude/projects");
-export const DOVEPAW_DIR = join(HOME, ".dovepaw");
+export const DOVEPAW_DIR = process.env.DOVEPAW_DATA_DIR ?? join(HOME, ".dovepaw");
 export const AGENT_SETTINGS_DIR = join(DOVEPAW_DIR, "settings.agents");
 
 /** ~/.dovepaw/agents/logs/.<agentName> — persistent per-agent log directory */
