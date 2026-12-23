@@ -289,6 +289,10 @@ sequenceDiagram
   end
 ```
 
+### Free Memory (tray menu)
+
+The Electron tray menu has a "Free Memory (X in use)" item (`electron/lib/free-memory.ts`). The figure is the resident memory of the Electron main process and every descendant (the renderers, Next.js, the A2A servers and the Claude sessions they spawn), read from `ps` every 5 seconds. Clicking it closes every embedded-browser tab through the same `closeAllTabs()` used by clearing history, clears the HTTP and code caches of the default session and `persist:browser-profile` (cookies and storage are kept), waits for the renderers to exit, and shows a notification with the before and after totals. It does not restart Next.js or the A2A servers, so running chats and tasks keep going. "Restart Servers" covers the A2A servers.
+
 ## 8. ConversationContext
 
 `ConversationProvider` lives in `chat-app.tsx` and exposes `isLoading`, `activeAgentId`, `doveIsRunning`. Consumers read it for cross-cutting UI state (e.g. agent-button shimmer, sidebar processing badges).

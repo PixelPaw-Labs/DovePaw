@@ -4,6 +4,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  Notification,
   session,
   shell,
   Tray,
@@ -40,6 +41,7 @@ import { computeLoadFailureMessage } from "./lib/load-error";
 import { nextScriptForMode } from "./lib/next-script";
 import { renderErrorPage } from "./lib/error-page";
 import { teardownTab } from "./lib/tab-teardown";
+import { formatFreedMemory, formatMemory, freeMemory, readProcessTreeKB } from "./lib/free-memory";
 import { animate } from "animejs";
 
 // Prevent Google/sites from detecting Electron's Chromium as a bot
@@ -73,6 +75,8 @@ let ovProcess: ChildProcess | null = null;
 let isQuitting = false;
 let browserPanelVisible = false;
 let browserCompact = false;
+let closeAllBrowserTabs: (() => void) | null = null;
+let memoryInUseKB: number | null = null;
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -173,6 +177,13 @@ function buildMenu(isHealthy: boolean): Electron.Menu {
       label: "Restart Servers",
       click: restartServers,
     },
+    {
+      label:
+        memoryInUseKB === null
+          ? "Free Memory"
+          : `Free Memory (${formatMemory(memoryInUseKB)} in use)`,
+      click: () => void releaseMemory(),
+    },
     { type: "separator" },
     {
       label: "Open Logs",
@@ -199,6 +210,31 @@ function buildMenu(isHealthy: boolean): Electron.Menu {
       },
     },
   ]);
+}
+
+async function releaseMemory(): Promise<void> {
+  try {
+    const result = await freeMemory({
+      sessions: [session.defaultSession, session.fromPartition("persist:browser-profile")],
+      closeBrowserTabs: () => closeAllBrowserTabs?.(),
+      measureKB: () => readProcessTreeKB(process.pid),
+      settle: () => new Promise((r) => setTimeout(r, 1_500)),
+    });
+    memoryInUseKB = result.afterKB;
+    refreshTray();
+    new Notification({ title: SERVICE_NAME, body: formatFreedMemory(result) }).show();
+  } catch (err) {
+    console.warn("[memory] free memory failed:", err);
+  }
+}
+
+async function refreshMemoryInUse(): Promise<void> {
+  try {
+    memoryInUseKB = await readProcessTreeKB(process.pid);
+    refreshTray();
+  } catch (err) {
+    console.warn("[memory] reading memory in use failed:", err);
+  }
 }
 
 // ── Window state ──────────────────────────────────────────────────────────────
@@ -648,6 +684,7 @@ void app.whenReady().then(async () => {
     // Snapshot keys first — closeTab mutates the map while iterating.
     for (const sessionId of Array.from(tabs.keys())) closeTab(sessionId);
   }
+  closeAllBrowserTabs = closeAllTabs;
 
   function switchToTab(sessionId: string): void {
     const tab = getOrCreateTab(sessionId);
@@ -908,6 +945,8 @@ void app.whenReady().then(async () => {
   void startOpenViking();
   startNextJs();
   setInterval(checkHealth, 5_000);
+  void refreshMemoryInUse();
+  setInterval(() => void refreshMemoryInUse(), 5_000);
 });
 
 function killGroup(proc: ChildProcess | null): void {
