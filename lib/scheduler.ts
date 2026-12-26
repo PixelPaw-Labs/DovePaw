@@ -12,6 +12,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { consola } from "consola";
 import type { AgentDef } from "./agents";
+import { externalPackagesInBundle } from "./bundle-utils";
 import type { ScheduledJob } from "./agents-config-schemas";
 import * as macosInstaller from "./macos/installer";
 import * as linuxInstaller from "./linux/installer";
@@ -221,3 +222,7 @@ class LinuxSchedulerPlatform implements SchedulerPlatform {
 
 export const scheduler: SchedulerPlatform =
   process.platform === "linux" ? new LinuxSchedulerPlatform() : new MacosSchedulerPlatform();
+
+export async function installAgentWithBundlePackages(agent: AgentDef): Promise<void> {
+  await scheduler.installAgent(agent, externalPackagesInBundle(agent.name));
+}
