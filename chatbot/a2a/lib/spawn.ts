@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { TSX_BIN, OPENVIKING_CLI_CONFIG, OPENVIKING_PORT_FILE } from "@/lib/paths";
 import { withKeepAwake } from "@@/lib/keep-awake";
 import { stripStartReminder } from "@@/lib/subagent-reminder";
-import { KILL_ESCALATION_MS } from "@@/lib/process-constants";
+import { killProcessTree } from "@@/lib/process-orphan-cleanup";
 import type { AgentConfig } from "./agent-config-builder";
 export type {
   ScriptCompletedContent,
@@ -70,6 +70,12 @@ export function getPendingRunIds(): string[] {
   return [...runningScripts.keys()];
 }
 
+const liveScriptPids = new Set<number>();
+
+export async function stopAllScripts(): Promise<void> {
+  await Promise.all([...liveScriptPids].map((pid) => killProcessTree(pid)));
+}
+
 // ─── spawnAndCollect ──────────────────────────────────────────────────────────
 
 /**
@@ -109,28 +115,9 @@ export function spawnAndCollect(
     detached: true,
   });
 
-  let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+  if (proc.pid) liveScriptPids.add(proc.pid);
   const killProc = () => {
-    try {
-      process.kill(-proc.pid!, "SIGTERM");
-    } catch {
-      try {
-        proc.kill("SIGTERM");
-      } catch {}
-    }
-    // Backstop: if the script ignores SIGTERM (custom handler stuck,
-    // uninterruptible syscall, tight CPU loop), escalate to SIGKILL so
-    // the OS reaps the process — otherwise it can keep making billable
-    // API calls long after the user clicked STOP.
-    sigkillTimer = setTimeout(() => {
-      try {
-        process.kill(-proc.pid!, "SIGKILL");
-      } catch {
-        try {
-          proc.kill("SIGKILL");
-        } catch {}
-      }
-    }, KILL_ESCALATION_MS);
+    if (proc.pid) void killProcessTree(proc.pid);
   };
 
   if (signal?.aborted) {
@@ -153,7 +140,7 @@ export function spawnAndCollect(
     });
 
     proc.on("close", (code) => {
-      if (sigkillTimer) clearTimeout(sigkillTimer);
+      if (proc.pid) liveScriptPids.delete(proc.pid);
       resolve(
         lines.length > 0
           ? lines.join("\n")
@@ -162,7 +149,7 @@ export function spawnAndCollect(
     });
 
     proc.on("error", (err) => {
-      if (sigkillTimer) clearTimeout(sigkillTimer);
+      if (proc.pid) liveScriptPids.delete(proc.pid);
       resolve(`Spawn error: ${err.message}`);
     });
   });

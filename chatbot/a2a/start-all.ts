@@ -13,6 +13,7 @@ import { existsSync, writeFileSync, readFileSync, rmSync, mkdirSync } from "node
 import { dirname } from "node:path";
 import { consola } from "consola";
 import { getAvailablePort, writePortsManifest, createServerFromDef } from "./lib/base-server.js";
+import { stopAllScripts } from "./lib/spawn.js";
 import { PORTS_FILE, A2A_SERVERS_PID_FILE, PROCESSING_FILE } from "@/lib/paths";
 import { readAgentsConfig } from "@@/lib/agents-config";
 
@@ -59,18 +60,17 @@ const cleanupProcessing = () => {
   } catch {}
 };
 
-process.on("SIGINT", () => {
+const shutdown = async () => {
   consola.info("Shutting down A2A servers…");
   cleanupPid();
   cleanupProcessing();
+  await stopAllScripts();
   process.exit(0);
-});
+};
 
-process.on("SIGTERM", () => {
-  cleanupPid();
-  cleanupProcessing();
-  process.exit(0);
-});
+process.once("SIGINT", () => void shutdown());
+process.once("SIGTERM", () => void shutdown());
+process.on("exit", () => void stopAllScripts());
 
 // The Claude Agent SDK's handleControlRequest calls write() to the claude CLI stdin
 // after the process is killed on task cancellation. The rejected promise escapes

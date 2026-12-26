@@ -31,7 +31,7 @@ flowchart LR
   CASC --> EXE["A2A server's executor.cancelTask(taskId)"]
   EXE --> EAC["executor.abortController.abort()"]
   EAC --> Q["Inner sub-agent query() unwinds"]
-  Q --> SP["spawn.ts kills child process group via SIGTERM"]
+  Q --> SP["spawn.ts kills the script's whole process tree (SIGTERM, then SIGKILL)"]
 ```
 
 ## 3. Session-row state machine
@@ -84,7 +84,7 @@ sequenceDiagram
     EXE->>EXE: abortController.abort()
     Note over EXE: workspace preserved — cancelTask() does NOT delete it<br/>Cleanup belongs to the DELETE path only
     EXE->>Q: inner sub-agent query unwinds
-    Q->>Proc: SDK abort cascades to script's start_script tool<br/>spawn.ts: process.kill(-pid, SIGTERM)
+    Q->>Proc: SDK abort cascades to script's start_script tool<br/>spawn.ts: killProcessTree(pid)
     Proc-->>Q: exit
   and route.ts finally block
     NX->>NX: agentContextRegistry.persist(sessionId, ctxMap)
@@ -232,12 +232,6 @@ Combined effect of Concerns 1 + 7: STOP → resume of Dove session → ask\_\* w
 - Intended for an unimplemented "kill all tasks for agent X" UI affordance.
 
 If kept, document the intent; if not, remove (single-purpose utilities tend to bit-rot).
-
-### Concern 12 · ★ — Process-group descendants can escape
-
-`spawn.ts` uses `detached: true` + `process.kill(-pid, "SIGTERM")` — the kill reaches every process in the spawned tsx's group. But any descendant that itself uses `detached: true` and `setsid()` (or equivalent) becomes its own process-group leader and **escapes** the parent's group kill. Current code paths likely don't do this, but the SDK's Bash tool subprocesses, or any future nested `claude` CLI invocation, could.
-
-Verifying takes a small audit of every `spawn()` call reachable from agent scripts. Not done in this spec.
 
 ### Concern 9 · ★ — Group abort is implicit, not enforced
 

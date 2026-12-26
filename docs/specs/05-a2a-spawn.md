@@ -220,7 +220,9 @@ sequenceDiagram
 
 Worth highlighting:
 
-- **`detached: true`** — the child gets its own process group so `process.kill(-pid, "SIGTERM")` cleans up Claude CLI subprocesses spawned by the script.
+- **`detached: true`** — the child gets its own process group, so the script outlives a hiccup in its parent and can be signalled as a group.
+- **Stop kills the whole tree, not just the group.** Claude Code's Bash tool starts each command (for example `cargo test`) in its own process group, so a group kill misses it and it is re-parented to launchd once its parent dies. On abort, `spawn.ts` calls `killProcessTree(pid)` (`lib/process-orphan-cleanup.ts`): it snapshots every descendant with one `ps` call, sends SIGTERM to the group and to each descendant, then SIGKILL to the same set after `KILL_ESCALATION_MS`.
+- **The A2A server stops its runs before it exits.** `spawn.ts` tracks every live script PID. On SIGINT/SIGTERM, `start-all.ts` calls `stopAllScripts()` (tree-kill each one), waits for the SIGKILL step, then exits. The `exit` handler sends SIGTERM to every tree for crash paths. Without this, a `tsx --watch` reload or a DovePaw restart left every running script and its children alive with no handle to stop them. `killAllServers()` waits `2 × KILL_ESCALATION_MS` before force-killing the server so this shutdown can finish.
 - **`OPENVIKING_CLI_CONFIG_FILE` env** — set only when the sidecar's port file exists; falls through to the user's global `~/.openviking/ovcli.conf` otherwise.
 - **`runId = taskId`** — the script's runId is identical to the A2A taskId, so workspace dir `<alias>-<first8 of taskId>` and the runId share a traceable suffix.
 
@@ -398,13 +400,13 @@ sequenceDiagram
   participant AC as AbortController
   participant SDK as Claude Agent SDK
   participant SP as spawn.ts
-  participant Proc as child process group
+  participant Proc as child process tree
 
   U->>SR: PATCH /api/chat stop or DELETE /api/chat
   SR->>AC: subprocessController.abort
   AC->>SDK: query unwinds
   SDK->>SP: PendingRegistry resolves remaining, signal aborts spawned procs
-  SP->>Proc: process.kill -pid SIGTERM
+  SP->>Proc: killProcessTree(pid): SIGTERM group + every descendant, SIGKILL after KILL_ESCALATION_MS
   Proc-->>SP: exit
   AC->>SDK: any open canUseTool promises resolve via abort race
   Note over SDK: PostToolUse / Stop hooks no longer relevant

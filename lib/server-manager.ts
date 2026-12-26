@@ -44,7 +44,7 @@ export async function killAllServers(): Promise<void> {
   if (pid === null) return;
 
   signalServerProcess(pid, "SIGTERM");
-  await new Promise((resolve) => setTimeout(resolve, KILL_ESCALATION_MS));
+  await new Promise((resolve) => setTimeout(resolve, KILL_ESCALATION_MS * 2));
   signalServerProcess(pid, "SIGKILL");
 }
 

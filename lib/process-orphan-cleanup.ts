@@ -12,7 +12,7 @@
  * check it on next boot, kill the named process if it's still alive.
  */
 
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
@@ -43,6 +43,57 @@ export function terminateChild(proc: { pid?: number; kill(sig: NodeJS.Signals): 
     proc.kill("SIGTERM");
   } catch {}
   if (proc.pid) scheduleSigkill(proc.pid);
+}
+
+export function listDescendantPids(rootPid: number): number[] {
+  let stdout: string;
+  try {
+    stdout = execFileSync("ps", ["-Ao", "pid=,ppid="], { encoding: "utf-8" });
+  } catch {
+    return [];
+  }
+  const childrenOf = new Map<number, number[]>();
+  for (const line of stdout.split("\n")) {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+    if (!Number.isFinite(pid) || !Number.isFinite(ppid)) continue;
+    const siblings = childrenOf.get(ppid);
+    if (siblings) siblings.push(pid);
+    else childrenOf.set(ppid, [pid]);
+  }
+  const descendants: number[] = [];
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    for (const child of childrenOf.get(queue.shift()!) ?? []) {
+      descendants.push(child);
+      queue.push(child);
+    }
+  }
+  return descendants;
+}
+
+function signalTree(rootPid: number, pids: number[], signal: NodeJS.Signals): void {
+  try {
+    process.kill(-rootPid, signal);
+  } catch {}
+  for (const pid of [rootPid, ...pids]) {
+    try {
+      process.kill(pid, signal);
+    } catch {}
+  }
+}
+
+export function killProcessTree(
+  rootPid: number,
+  delayMs: number = KILL_ESCALATION_MS,
+): Promise<void> {
+  const descendants = listDescendantPids(rootPid);
+  signalTree(rootPid, descendants, "SIGTERM");
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      signalTree(rootPid, descendants, "SIGKILL");
+      resolve();
+    }, delayMs).unref();
+  });
 }
 
 /**

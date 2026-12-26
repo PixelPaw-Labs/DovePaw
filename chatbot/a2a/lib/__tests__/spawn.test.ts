@@ -3,18 +3,6 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 
-/**
- * Tests for spawnAndCollect signal handling.
- *
- * The abort-on-kill path (signal.addEventListener → process.kill(-pid)) cannot
- * be reliably tested via mocks due to vitest module isolation — the `process`
- * and `existsSync` references inside spawn.ts are sandboxed separately.
- *
- * The abort wiring is verified by:
- *   1. Code review: signal?.addEventListener("abort", () => proc.kill("SIGTERM"), { once: true })
- *   2. The AbortSignal smoke test below, confirming addEventListener fires synchronously.
- */
-
 describe("AbortSignal fires synchronously", () => {
   it("addEventListener 'abort' fires when controller.abort() is called", () => {
     const controller = new AbortController();
@@ -31,8 +19,9 @@ describe("AbortSignal fires synchronously", () => {
   });
 });
 
-const { mockSpawn, mockKeepAwake } = vi.hoisted(() => ({
+const { mockSpawn, mockKeepAwake, mockKillProcessTree } = vi.hoisted(() => ({
   mockSpawn: vi.fn(),
+  mockKillProcessTree: vi.fn(),
   // Passthrough by default so no test acquires a real OS sleep lock.
   mockKeepAwake: vi.fn((_description: string, fn: () => Promise<unknown>) => fn()),
 }));
@@ -51,9 +40,11 @@ vi.mock("@/lib/paths", () => ({
   OPENVIKING_PORT_FILE: "/mock/.dovepaw/.openviking-port.json",
 }));
 vi.mock("@@/lib/keep-awake", () => ({ withKeepAwake: mockKeepAwake }));
+vi.mock("@@/lib/process-orphan-cleanup", () => ({ killProcessTree: mockKillProcessTree }));
 
 import { existsSync } from "node:fs";
 import {
+  stopAllScripts,
   spawnAndCollect,
   startScript,
   awaitScript,
@@ -430,43 +421,66 @@ describe("spawnAndCollect — OpenViking env injection", () => {
   });
 });
 
-describe("spawnAndCollect — SIGTERM → SIGKILL escalation", () => {
+describe("spawnAndCollect — stop kills the whole process tree", () => {
   beforeEach(() => {
     mockSpawn.mockReset();
+    mockKillProcessTree.mockReset();
     vi.mocked(existsSync).mockReturnValue(true);
-    vi.useFakeTimers();
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("sends SIGKILL after KILL_ESCALATION_MS if the process does not exit after SIGTERM", () => {
-    const proc = makeProc();
+  it("kills the script's process tree when the signal aborts", () => {
+    makeProc();
     const controller = new AbortController();
     spawnAndCollect(BASE_CONFIG, "run", controller.signal);
 
     controller.abort();
 
-    // SIGTERM fires immediately. The first kill happens via process.kill(-pid)
-    // wrapped in try/catch; in tests proc.kill is only called via the catch
-    // fallback. We assert on its eventual SIGKILL call.
-    vi.advanceTimersByTime(1_000);
-    expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+    expect(mockKillProcessTree).toHaveBeenCalledWith(99999);
   });
 
-  it("does NOT send SIGKILL if the process exits within the escalation window", () => {
-    const proc = makeProc();
+  it("kills the process tree immediately when the signal is already aborted", () => {
+    makeProc();
     const controller = new AbortController();
-    const { promise } = spawnAndCollect(BASE_CONFIG, "run", controller.signal);
-
     controller.abort();
-    // Process exits cleanly before SIGKILL would fire
-    proc.emit("close", 0);
 
-    vi.advanceTimersByTime(5_000);
-    expect(proc.kill).not.toHaveBeenCalledWith("SIGKILL");
-    return promise;
+    spawnAndCollect(BASE_CONFIG, "run", controller.signal);
+
+    expect(mockKillProcessTree).toHaveBeenCalledWith(99999);
+  });
+
+  it("does not kill anything when the signal never aborts", async () => {
+    const proc = makeProc();
+    const { promise } = spawnAndCollect(BASE_CONFIG, "run", new AbortController().signal);
+    proc.emit("close", 0);
+    await promise;
+
+    expect(mockKillProcessTree).not.toHaveBeenCalled();
+  });
+});
+
+describe("stopAllScripts", () => {
+  beforeEach(() => {
+    mockSpawn.mockReset();
+    mockKillProcessTree.mockReset();
+    mockKillProcessTree.mockResolvedValue(undefined);
+    vi.mocked(existsSync).mockReturnValue(true);
+  });
+
+  it("kills the process tree of every script still running", async () => {
+    const running = makeProc();
+    running.pid = 11111;
+    spawnAndCollect(BASE_CONFIG, "run");
+    const finished = makeProc();
+    finished.pid = 22222;
+    const { promise } = spawnAndCollect(BASE_CONFIG, "run");
+    finished.emit("close", 0);
+    await promise;
+
+    await stopAllScripts();
+
+    expect(mockKillProcessTree).toHaveBeenCalledWith(11111);
+    expect(mockKillProcessTree).not.toHaveBeenCalledWith(22222);
+    running.emit("close", 0);
   });
 });
 

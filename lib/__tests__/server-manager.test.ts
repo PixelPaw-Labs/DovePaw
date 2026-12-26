@@ -104,6 +104,8 @@ describe("killAllServers", () => {
 
     const promise = killAllServers();
     await vi.advanceTimersByTimeAsync(1_000);
+    expect(killSpy).not.toHaveBeenCalledWith(-123, "SIGKILL");
+    await vi.advanceTimersByTimeAsync(1_000);
     await promise;
 
     expect(rmSyncMock).toHaveBeenCalledWith(expect.stringContaining(".a2a-servers.pid"), {
