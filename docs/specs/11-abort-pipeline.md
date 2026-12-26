@@ -39,7 +39,7 @@ flowchart LR
 ```mermaid
 stateDiagram-v2
   [*] --> running: POST /api/chat created the row + sessionRunner.register
-  running --> done: query() end_turn → sessionRunner.complete → setSessionStatus(done)
+  running --> done: query() end_turn AND every start_* background task settled → sessionRunner.complete → setSessionStatus(done)
   running --> cancelled: sessionRunner.abort → onAbort callback → setSessionStatus(cancelled)
   running --> done_questionable: closeStaleSessions on next Next.js boot — see Concern 2
   cancelled --> running: User opens session from history + sends new prompt → POST creates new turn, re-registers
@@ -87,12 +87,16 @@ sequenceDiagram
     Q->>Proc: SDK abort cascades to script's start_script tool<br/>spawn.ts: process.kill(-pid, SIGTERM)
     Proc-->>Q: exit
   and route.ts finally block
-    NX->>NX: await Promise.allSettled(backgroundTasks)
     NX->>NX: agentContextRegistry.persist(sessionId, ctxMap)
     NX->>NX: SessionManager.save(...) with current dispatcher state
-    NX->>NX: sessionRunner.complete(sessionId) — no-op if abort already removed entry
+    NX->>NX: await Promise.allSettled(backgroundTasks)
+    NX->>NX: sessionRunner.complete(sessionId, subprocessController) — no-op if abort already removed entry
   end
 ```
+
+**A turn stays stoppable until its started tasks finish.** Dove often replies ("I've started X") while the agent tasks it launched with `start_*` keep streaming progress. The POST handler calls `sessionRunner.complete` only after `Promise.allSettled(backgroundTasks)`, so the session stays registered, and STOP still reaches those tasks, for as long as they run.
+
+**One session, many turns.** A follow-up message can arrive while an earlier turn is still waiting on its background tasks. `sessionRunner` holds a `Set` of controllers per session: `register` adds the turn's controller, `complete(sessionId, controller)` removes only that turn's controller and marks the session done when the last one leaves, and `abort` aborts every controller in the set.
 
 ## 5. DELETE — full cascade
 
@@ -129,14 +133,14 @@ In the POST finally block, the `deletedSessionIds.has(cleanupId)` check makes th
 
 Source-of-truth for "what does each operation touch?"
 
-| Operation                               | Subprocess controller aborted | Session row in DB         | Workspace dir | Memory provider | dove_agent_contexts   | session_events log    | active_sessions.context_id | agentContextRegistry cache |
-| --------------------------------------- | ----------------------------- | ------------------------- | ------------- | --------------- | --------------------- | --------------------- | -------------------------- | -------------------------- |
-| **PATCH STOP**                          | ✅                            | status → `cancelled`      | ❌ preserved¹ | ❌ untouched    | ❌ preserved          | ❌ kept               | ❌ preserved               | ❌ preserved               |
-| **DELETE method=delete**                | ✅                            | row gone                  | ❌ preserved² | ✅ if group     | ✅ cascaded both ways | ✅ deleted            | ✅ NULL'd                  | ✅ removed                 |
-| **DELETE method=stop**                  | ✅                            | status → `cancelled`      | ❌ preserved¹ | ❌ untouched    | ❌ preserved          | ❌ kept               | ❌ preserved               | ❌ preserved               |
-| **Session ended normally**              | (n/a — finished)              | status → `done`           | ❌ preserved  | ❌ untouched    | persisted             | kept                  | preserved                  | persisted to DB            |
-| **SIGTERM / exit**                      | ✅ best-effort (`abortAll`)   | status untouched here³    | ❌ untouched  | ❌ untouched    | untouched             | untouched             | untouched                  | untouched                  |
-| **Next.js boot — `closeStaleSessions`** | (n/a)                         | every `running` → `done`⁴ | untouched     | untouched       | untouched             | kept                  | untouched                  | gone (new process)         |
+| Operation                               | Subprocess controller aborted | Session row in DB         | Workspace dir | Memory provider | dove_agent_contexts   | session_events log | active_sessions.context_id | agentContextRegistry cache |
+| --------------------------------------- | ----------------------------- | ------------------------- | ------------- | --------------- | --------------------- | ------------------ | -------------------------- | -------------------------- |
+| **PATCH STOP**                          | ✅                            | status → `cancelled`      | ❌ preserved¹ | ❌ untouched    | ❌ preserved          | ❌ kept            | ❌ preserved               | ❌ preserved               |
+| **DELETE method=delete**                | ✅                            | row gone                  | ❌ preserved² | ✅ if group     | ✅ cascaded both ways | ✅ deleted         | ✅ NULL'd                  | ✅ removed                 |
+| **DELETE method=stop**                  | ✅                            | status → `cancelled`      | ❌ preserved¹ | ❌ untouched    | ❌ preserved          | ❌ kept            | ❌ preserved               | ❌ preserved               |
+| **Session ended normally**              | (n/a — finished)              | status → `done`           | ❌ preserved  | ❌ untouched    | persisted             | kept               | preserved                  | persisted to DB            |
+| **SIGTERM / exit**                      | ✅ best-effort (`abortAll`)   | status untouched here³    | ❌ untouched  | ❌ untouched    | untouched             | untouched          | untouched                  | untouched                  |
+| **Next.js boot — `closeStaleSessions`** | (n/a)                         | every `running` → `done`⁴ | untouched     | untouched       | untouched             | kept               | untouched                  | gone (new process)         |
 
 ¹ `cancelTask()` aborts the controller only — workspace is **not** deleted. Resume path is intact.
 ² `deleteSession` in the DB layer does not touch the workspace directly; workspace cleanup is handled separately per provider (group workspaces only, via `provider.delete`).
@@ -176,7 +180,7 @@ Both the route-level cleanup and the per-`canUseTool` cleanup target the same `g
 flowchart TD
   e1["process.on('SIGTERM', ...)"] --> abortAll["sessionRunner.abortAll()"]
   e2["process.on('exit', ...)"] --> abortAll
-  abortAll --> loop["for each (sessionId, entry) in sessions: entry.controller.abort() + try onAbort()"]
+  abortAll --> loop["for each (sessionId, entry) in sessions: abort every controller in entry.controllers + try onAbort()"]
   loop --> clear["sessions.clear()"]
 
   crash["Hard crash (SIGKILL, OOM)"] -. no handler .-> stale["DB rows stay 'running'"]

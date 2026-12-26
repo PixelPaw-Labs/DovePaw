@@ -238,15 +238,15 @@ export async function POST(request: Request) {
               assistantMsg: dispatcher.buildAssistantMessage(),
             },
           );
-          if (sessionRunner.isRunning(cleanupId)) {
-            sessionRunner.complete(cleanupId);
-          }
         }
         // Wait for all background start_* subscriptions to finish streaming
         // before closing the SSE stream — otherwise their progress events
         // arrive after the stream is closed and are silently dropped.
         await Promise.allSettled(backgroundTasks);
-        if (cleanupId) deletedSessionIds.delete(cleanupId);
+        if (cleanupId) {
+          sessionRunner.complete(cleanupId, subprocessController);
+          deletedSessionIds.delete(cleanupId);
+        }
       }
     },
   );

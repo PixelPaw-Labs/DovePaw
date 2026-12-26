@@ -120,7 +120,7 @@ flowchart TD
   sse --> client["SSE to browser"]
 
   Q --> done["query end_turn"]
-  done --> finalize["finally: persist context, save session, drain backgroundTasks"]
+  done --> finalize["finally: persist context, save session, drain backgroundTasks, then sessionRunner.complete"]
 ```
 
 ## 5. Reminders specific to Dove

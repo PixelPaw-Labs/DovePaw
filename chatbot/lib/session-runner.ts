@@ -1,5 +1,5 @@
 interface RunnerEntry {
-  controller: AbortController;
+  controllers: Set<AbortController>;
   label: string;
 }
 
@@ -17,18 +17,28 @@ class SessionRunner {
   }
 
   register(sessionId: string, controller: AbortController, label: string): void {
-    this.sessions.set(sessionId, { controller, label });
+    const entry = this.sessions.get(sessionId);
+    if (entry) {
+      entry.controllers.add(controller);
+      entry.label = label;
+      return;
+    }
+    this.sessions.set(sessionId, { controllers: new Set([controller]), label });
   }
 
   abort(sessionId: string): void {
     const entry = this.sessions.get(sessionId);
     if (!entry) return;
-    entry.controller.abort();
+    for (const controller of entry.controllers) controller.abort();
     this.sessions.delete(sessionId);
     this.callbacks.onAbort?.(sessionId);
   }
 
-  complete(sessionId: string): void {
+  complete(sessionId: string, controller: AbortController): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    entry.controllers.delete(controller);
+    if (entry.controllers.size > 0) return;
     this.sessions.delete(sessionId);
     this.callbacks.onComplete?.(sessionId);
   }
@@ -43,7 +53,7 @@ class SessionRunner {
 
   abortAll(): void {
     for (const [sessionId, entry] of this.sessions) {
-      entry.controller.abort();
+      for (const controller of entry.controllers) controller.abort();
       try {
         this.callbacks.onAbort?.(sessionId);
       } catch {
