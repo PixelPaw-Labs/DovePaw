@@ -687,7 +687,7 @@ void app.whenReady().then(async () => {
   closeAllBrowserTabs = closeAllTabs;
 
   function switchToTab(sessionId: string): void {
-    const tab = getOrCreateTab(sessionId);
+    getOrCreateTab(sessionId);
     const [w, h] = browserWin.getContentSize();
     for (const [id, t] of tabs) {
       if (id === sessionId) {
@@ -704,7 +704,6 @@ void app.whenReady().then(async () => {
       }
     }
     activeSessionId = sessionId;
-    void tab; // used above
     // Re-add toolbar last so it's always the topmost view, and resize it correctly
     const [tw, th] = browserWin.getContentSize();
     console.log(`[toolbar] setBounds width=${tw} height=${th} TOOLBAR_HEIGHT=${TOOLBAR_HEIGHT}`);
