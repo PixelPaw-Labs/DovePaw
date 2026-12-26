@@ -4,9 +4,7 @@ import type { AgentStatusEvent } from "@/lib/agent-task-state";
 
 describe("AgentTaskStateMachine", () => {
   function setup() {
-    const onTransition = vi.fn((event: AgentStatusEvent) => {
-      void event;
-    });
+    const onTransition = vi.fn<(event: AgentStatusEvent) => void>();
     const sm = new AgentTaskStateMachine(onTransition);
     return { sm, onTransition };
   }
