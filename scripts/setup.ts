@@ -24,7 +24,7 @@ import {
   syncOutputStyles,
   unlinkPluginSkills,
 } from "../lib/installer.js";
-import { scheduler } from "../lib/scheduler.js";
+import { installAgentWithBundlePackages, scheduler } from "../lib/scheduler.js";
 import { listPlugins } from "../lib/plugin-manager.js";
 
 const NATIVE_PACKAGES = ["@ladybugdb/core"];
@@ -73,7 +73,7 @@ if (install) {
   if (process.platform !== "win32") {
     console.log("\nInstalling scheduler entries...\n");
     await copyNativePackages(NATIVE_PACKAGES);
-    await Promise.all(agents.map((agent) => scheduler.installAgent(agent, NATIVE_PACKAGES)));
+    await Promise.all(agents.map(installAgentWithBundlePackages));
 
     console.log("\nVerifying...\n");
     await Promise.all(
