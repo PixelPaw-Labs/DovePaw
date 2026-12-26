@@ -8,6 +8,7 @@ import {
   segmentPassesThroughRect,
   findOptimalConnection,
   pointInRect,
+  rectListsEqual,
   type Point,
   type Rect,
 } from "./canvas-routing";
@@ -262,5 +263,22 @@ describe("findOptimalConnection", () => {
       false,
     );
     expect(blockedByObs).toBe(false);
+  });
+});
+
+describe("rectListsEqual", () => {
+  const a: Rect = { x: 0, y: 0, w: 100, h: 60 };
+  const b: Rect = { x: 200, y: 40, w: 100, h: 60 };
+
+  it("treats separately built lists with the same rects as equal", () => {
+    expect(rectListsEqual([a, b], [{ ...a }, { ...b }])).toBe(true);
+    expect(rectListsEqual([], [])).toBe(true);
+  });
+
+  it("detects a moved, resized, added or reordered rect", () => {
+    expect(rectListsEqual([a], [{ ...a, x: 1 }])).toBe(false);
+    expect(rectListsEqual([a], [{ ...a, h: 61 }])).toBe(false);
+    expect(rectListsEqual([a], [a, b])).toBe(false);
+    expect(rectListsEqual([a, b], [b, a])).toBe(false);
   });
 });

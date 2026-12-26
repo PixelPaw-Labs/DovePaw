@@ -13,14 +13,15 @@ import {
   MarkerType,
   ConnectionMode,
   NodeResizer,
-  applyNodeChanges,
+  NodeChangeset,
+  useEqualSelector,
   useInternalNode,
+  useNodesStore,
   useReactFlow,
-  useStore,
   type InternalNode,
   type Node,
   type Edge,
-  type NodeChange,
+  type NodesStore,
   type Connection,
   type NodeProps,
   type EdgeProps,
@@ -49,6 +50,7 @@ import {
   pointInRect,
   clampOutsideRects,
   nudgeControlPointClear,
+  rectListsEqual,
   rectsOverlap,
   segmentPassesThroughRect,
   type Rect,
@@ -638,23 +640,25 @@ function AgentEdge({
   //   - any edge with an ungrouped endpoint → obstacles = ungrouped agents only
   // Cross-scope cards are visually separated by the group box; including them
   // would re-route bezier paths every frame when a group is dragged past them.
-  const obstacleRects = useStore((s) => {
-    const srcParent = s.nodeLookup.get(source)?.parentId;
-    const tgtParent = s.nodeLookup.get(target)?.parentId;
-    const sameGroupId = srcParent != null && srcParent === tgtParent ? srcParent : null;
-    const rects: Rect[] = [];
-    s.nodeLookup.forEach((n, nodeId) => {
-      if (nodeId === source || nodeId === target || n.type === "groupNode") return;
-      if (sameGroupId != null ? n.parentId !== sameGroupId : n.parentId != null) return;
-      rects.push({
-        x: n.internals.positionAbsolute.x,
-        y: n.internals.positionAbsolute.y,
-        w: n.measured?.width ?? NODE_W,
-        h: n.measured?.height ?? NODE_H,
+  const obstacleRects = useNodesStore(
+    useEqualSelector((s: NodesStore) => {
+      const srcParent = s.nodeLookup.get(source)?.parentId;
+      const tgtParent = s.nodeLookup.get(target)?.parentId;
+      const sameGroupId = srcParent != null && srcParent === tgtParent ? srcParent : null;
+      const rects: Rect[] = [];
+      s.nodeLookup.forEach((n, nodeId) => {
+        if (nodeId === source || nodeId === target || n.type === "groupNode") return;
+        if (sameGroupId != null ? n.parentId !== sameGroupId : n.parentId != null) return;
+        rects.push({
+          x: n.internals.positionAbsolute.x,
+          y: n.internals.positionAbsolute.y,
+          w: n.measured?.width ?? NODE_W,
+          h: n.measured?.height ?? NODE_H,
+        });
       });
-    });
-    return rects;
-  });
+      return rects;
+    }, rectListsEqual),
+  );
 
   if (!sourceNode || !targetNode) return null;
 
@@ -1890,7 +1894,8 @@ function AgentLinksCanvasInner({ agentConfigs, linksFile }: AgentLinksCanvasProp
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
 
   // Apply node changes every frame; persist positions only on drag-end.
-  const onNodesChange = useCallback((changes: NodeChange<AnyFlowNode>[]) => {
+  const onNodesChange = useCallback((changeset: NodeChangeset<AnyFlowNode>) => {
+    const changes = changeset.toArray();
     setNodes((prev) => {
       const groupNodes = prev.filter(isGroupNode);
 
@@ -1924,7 +1929,7 @@ function AgentLinksCanvasInner({ agentConfigs, linksFile }: AgentLinksCanvasProp
           ? { ...c, position: clampedPos }
           : c;
       });
-      const next = applyNodeChanges(clamped, prev);
+      const next = new NodeChangeset(clamped).applyTo(prev);
       if (changes.some((c) => c.type === "position" && c.dragging === false)) {
         savePositions(next);
       }
