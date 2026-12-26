@@ -115,5 +115,20 @@
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@ladybugdb/core": {
+      "cmake-js": "^9.0.0"
+    },
+    "ansi-to-react": {
+      "linkify-it": "^5.0.2"
+    },
+    "app-builder-lib": {
+      "tar@^7.0.0": "^8.2.1",
+      "node-gyp@^12.0.0": "^13.2.0",
+      "semver@^7.0.0": "^7.8.6"
+    },
+    "minimatch@^10.0.0": "^11.0.8",
+    "minimatch@^9.0.0": "^11.0.8"
   }
 }
